@@ -113,6 +113,48 @@ class LyricsOverlayTest {
         // Top-left stayed at screenWidth - x - width = 1280 - 120 - 300 = 860
         assertEquals(860, bounds.screenWidth - grown.x - grown.width)
         assertEquals(80, grown.y)
+
+        // Left-edge drag leftward (dx = -80) widens while keeping right edge x anchored at 120
+        val leftGrown =
+            LyricsOverlayService.resizeOverlay(
+                initial = initial,
+                edge = OverlayResizeEdge.LEFT,
+                dx = -80f,
+                dy = 0f,
+                bounds = bounds,
+                density = 1.0f,
+            )
+        assertEquals(380, leftGrown.width)
+        assertEquals(120, leftGrown.x)
+        assertEquals(400, leftGrown.height)
+
+        // Right-edge drag rightward (dx = +50) widens while keeping left edge anchored at 860
+        val rightGrown =
+            LyricsOverlayService.resizeOverlay(
+                initial = initial,
+                edge = OverlayResizeEdge.RIGHT,
+                dx = 50f,
+                dy = 0f,
+                bounds = bounds,
+                density = 1.0f,
+            )
+        assertEquals(350, rightGrown.width)
+        assertEquals(70, rightGrown.x)
+        assertEquals(860, bounds.screenWidth - rightGrown.x - rightGrown.width)
+
+        // Bottom-left drag expands both leftward and downward while keeping x anchored
+        val bottomLeftGrown =
+            LyricsOverlayService.resizeOverlay(
+                initial = initial,
+                edge = OverlayResizeEdge.BOTTOM_LEFT,
+                dx = -60f,
+                dy = 70f,
+                bounds = bounds,
+                density = 1.0f,
+            )
+        assertEquals(360, bottomLeftGrown.width)
+        assertEquals(470, bottomLeftGrown.height)
+        assertEquals(120, bottomLeftGrown.x)
     }
 
     @Test

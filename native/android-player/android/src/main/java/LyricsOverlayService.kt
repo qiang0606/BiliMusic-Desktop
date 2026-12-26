@@ -72,6 +72,14 @@ internal data class OverlayGeometry(
     val height: Int,
 )
 
+internal enum class OverlayResizeEdge {
+    LEFT,
+    RIGHT,
+    BOTTOM,
+    BOTTOM_LEFT,
+    BOTTOM_RIGHT,
+}
+
 /**
  * Foreground service hosting the vertical multi-line scrolling lyrics overlay
  * adaptive across Android 9 (API 28) car head-units and Android 16 phones.
@@ -227,8 +235,9 @@ class LyricsOverlayService : Service() {
             )
         }
 
-        internal fun resizeFromBottomRight(
+        internal fun resizeOverlay(
             initial: OverlayGeometry,
+            edge: OverlayResizeEdge,
             dx: Float,
             dy: Float,
             bounds: OverlayDisplayBounds,
@@ -248,14 +257,33 @@ class LyricsOverlayService : Service() {
                 }
             val minH = dpPx(safeDensity, MIN_HEIGHT_DP).coerceAtMost(maxUsableHeight)
 
-            // Keep the top-left corner anchored while resizing from the bottom-right handle.
-            val leftEdge = bounds.screenWidth - initial.x - initial.width
-            val availableWidth = (bounds.screenWidth - bounds.insetEnd - leftEdge).coerceAtLeast(minW)
-            val targetWidth = (initial.width + dx).roundToInt().coerceIn(minW, minOf(maxW, availableWidth))
-            val nextX = initial.x - (targetWidth - initial.width)
+            var targetWidth = initial.width
+            var nextX = initial.x
+            var targetHeight = initial.height
 
-            val availableHeight = (bounds.screenHeight - bounds.insetBottom - initial.y).coerceAtLeast(minH)
-            val targetHeight = (initial.height + dy).roundToInt().coerceIn(minH, minOf(maxUsableHeight, availableHeight))
+            when (edge) {
+                OverlayResizeEdge.LEFT, OverlayResizeEdge.BOTTOM_LEFT -> {
+                    // Right edge stays anchored at initial.x (Gravity.END); dragging left (dx < 0) widens.
+                    val availableLeftWidth = (bounds.screenWidth - bounds.insetStart - initial.x).coerceAtLeast(minW)
+                    targetWidth = (initial.width - dx).roundToInt().coerceIn(minW, minOf(maxW, availableLeftWidth))
+                    nextX = initial.x
+                }
+
+                OverlayResizeEdge.RIGHT, OverlayResizeEdge.BOTTOM_RIGHT -> {
+                    // Left edge stays anchored; dragging right (dx > 0) widens and pulls x closer to the right edge.
+                    val leftEdge = bounds.screenWidth - initial.x - initial.width
+                    val availableRightWidth = (bounds.screenWidth - bounds.insetEnd - leftEdge).coerceAtLeast(minW)
+                    targetWidth = (initial.width + dx).roundToInt().coerceIn(minW, minOf(maxW, availableRightWidth))
+                    nextX = initial.x - (targetWidth - initial.width)
+                }
+
+                OverlayResizeEdge.BOTTOM -> Unit
+            }
+
+            if (edge == OverlayResizeEdge.BOTTOM || edge == OverlayResizeEdge.BOTTOM_LEFT || edge == OverlayResizeEdge.BOTTOM_RIGHT) {
+                val availableHeight = (bounds.screenHeight - bounds.insetBottom - initial.y).coerceAtLeast(minH)
+                targetHeight = (initial.height + dy).roundToInt().coerceIn(minH, minOf(maxUsableHeight, availableHeight))
+            }
 
             return clampGeometry(
                 OverlayGeometry(x = nextX, y = initial.y, width = targetWidth, height = targetHeight),
@@ -263,6 +291,22 @@ class LyricsOverlayService : Service() {
                 safeDensity,
             )
         }
+
+        internal fun resizeFromBottomRight(
+            initial: OverlayGeometry,
+            dx: Float,
+            dy: Float,
+            bounds: OverlayDisplayBounds,
+            density: Float,
+        ): OverlayGeometry =
+            resizeOverlay(
+                initial = initial,
+                edge = OverlayResizeEdge.BOTTOM_RIGHT,
+                dx = dx,
+                dy = dy,
+                bounds = bounds,
+                density = density,
+            )
 
         internal fun backgroundColorForOpacity(opacityPercent: Int): Int {
             val clamped = opacityPercent.coerceIn(MIN_BG_OPACITY, MAX_BG_OPACITY)
@@ -414,11 +458,9 @@ class LyricsOverlayService : Service() {
     private var windowManager: WindowManager? = null
     private var rootFrame: FrameLayout? = null
     private var cardBackgroundDrawable: GradientDrawable? = null
-    private var topFadeView: View? = null
-    private var bottomFadeView: View? = null
     private var windowParams: WindowManager.LayoutParams? = null
     private var controlBar: LinearLayout? = null
-    private var resizeHandleView: ImageView? = null
+    private val resizeHandleViews = mutableListOf<View>()
     private var playPauseButton: ImageButton? = null
     private var lockButton: ImageButton? = null
     private var coverImageView: ImageView? = null
@@ -826,18 +868,124 @@ class LyricsOverlayService : Service() {
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
         )
 
-        val resizeHandle =
+        resizeHandleViews.clear()
+        val handleVisibility = if (isLocked) View.GONE else View.VISIBLE
+
+        fun addEdgeResizeStrip(
+            edge: OverlayResizeEdge,
+            layoutParams: FrameLayout.LayoutParams,
+            pillWidthDp: Int,
+            pillHeightDp: Int,
+            pillGravity: Int,
+            pillMarginStartDp: Int = 0,
+            pillMarginEndDp: Int = 0,
+            pillMarginBottomDp: Int = 0,
+            description: String,
+        ) {
+            val strip =
+                FrameLayout(this).apply {
+                    contentDescription = description
+                    visibility = handleVisibility
+                    val pill =
+                        View(this@LyricsOverlayService).apply {
+                            background =
+                                GradientDrawable().apply {
+                                    shape = GradientDrawable.RECTANGLE
+                                    cornerRadius = dp(2).toFloat()
+                                    setColor(0x66DCE7F2)
+                                }
+                        }
+                    addView(
+                        pill,
+                        FrameLayout
+                            .LayoutParams(dp(pillWidthDp), dp(pillHeightDp), pillGravity)
+                            .apply {
+                                marginStart = dp(pillMarginStartDp)
+                                marginEnd = dp(pillMarginEndDp)
+                                bottomMargin = dp(pillMarginBottomDp)
+                            },
+                    )
+                }
+            attachResizeListener(strip, edge, params, wm, shell)
+            resizeHandleViews.add(strip)
+            shell.addView(strip, layoutParams)
+        }
+
+        // Left & right edge grips allow widening/narrowing from either side (critical when docked on the right).
+        addEdgeResizeStrip(
+            edge = OverlayResizeEdge.LEFT,
+            layoutParams =
+                FrameLayout
+                    .LayoutParams(dp(20), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START)
+                    .apply {
+                        topMargin = dp(88)
+                        bottomMargin = dp(38)
+                    },
+            pillWidthDp = 3,
+            pillHeightDp = 34,
+            pillGravity = Gravity.CENTER_VERTICAL or Gravity.START,
+            pillMarginStartDp = 3,
+            description = "拖动左边缘调整悬浮窗宽度",
+        )
+        addEdgeResizeStrip(
+            edge = OverlayResizeEdge.RIGHT,
+            layoutParams =
+                FrameLayout
+                    .LayoutParams(dp(20), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END)
+                    .apply {
+                        topMargin = dp(88)
+                        bottomMargin = dp(38)
+                    },
+            pillWidthDp = 3,
+            pillHeightDp = 34,
+            pillGravity = Gravity.CENTER_VERTICAL or Gravity.END,
+            pillMarginEndDp = 3,
+            description = "拖动右边缘调整悬浮窗宽度",
+        )
+        addEdgeResizeStrip(
+            edge = OverlayResizeEdge.BOTTOM,
+            layoutParams =
+                FrameLayout
+                    .LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(20), Gravity.BOTTOM)
+                    .apply {
+                        marginStart = dp(40)
+                        marginEnd = dp(40)
+                    },
+            pillWidthDp = 36,
+            pillHeightDp = 3,
+            pillGravity = Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM,
+            pillMarginBottomDp = 4,
+            description = "拖动底边缘调整悬浮窗高度",
+        )
+
+        val bottomLeftHandle =
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_overlay_resize_corner)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                scaleX = -1f
+                setPadding(dp(10), dp(10), dp(6), dp(6))
+                contentDescription = "拖动左下角调整悬浮窗大小"
+                visibility = handleVisibility
+            }
+        attachResizeListener(bottomLeftHandle, OverlayResizeEdge.BOTTOM_LEFT, params, wm, shell)
+        resizeHandleViews.add(bottomLeftHandle)
+        shell.addView(
+            bottomLeftHandle,
+            FrameLayout.LayoutParams(dp(36), dp(36), Gravity.BOTTOM or Gravity.START),
+        )
+
+        val bottomRightHandle =
             ImageView(this).apply {
                 setImageResource(R.drawable.ic_overlay_resize_corner)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setPadding(dp(10), dp(10), dp(6), dp(6))
-                contentDescription = "拖动调整悬浮窗大小"
-                visibility = if (isLocked) View.GONE else View.VISIBLE
+                contentDescription = "拖动右下角调整悬浮窗大小"
+                visibility = handleVisibility
             }
-        attachResizeListener(resizeHandle, params, wm, shell)
-        resizeHandleView = resizeHandle
+        attachResizeListener(bottomRightHandle, OverlayResizeEdge.BOTTOM_RIGHT, params, wm, shell)
+        resizeHandleViews.add(bottomRightHandle)
         shell.addView(
-            resizeHandle,
+            bottomRightHandle,
             FrameLayout.LayoutParams(dp(36), dp(36), Gravity.BOTTOM or Gravity.END),
         )
 
@@ -1009,6 +1157,7 @@ class LyricsOverlayService : Service() {
 
     private fun attachResizeListener(
         handle: View,
+        edge: OverlayResizeEdge,
         params: WindowManager.LayoutParams,
         wm: WindowManager,
         shell: View,
@@ -1034,8 +1183,9 @@ class LyricsOverlayService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     if (!resizing) return@setOnTouchListener false
                     val next =
-                        resizeFromBottomRight(
+                        resizeOverlay(
                             initial = initial,
+                            edge = edge,
                             dx = event.rawX - downX,
                             dy = event.rawY - downY,
                             bounds = bounds,
@@ -1115,11 +1265,14 @@ class LyricsOverlayService : Service() {
                     }
             }
 
+        val shadowRadius = dp(2).toFloat()
+        val shadowDy = dp(1).toFloat()
         val titleView =
             TextView(this).apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 setTextColor(0xFFF4F8FC.toInt())
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setShadowLayer(shadowRadius, 0f, shadowDy, 0xCC000000.toInt())
                 setSingleLine(true)
                 ellipsize = TextUtils.TruncateAt.MARQUEE
                 marqueeRepeatLimit = -1
@@ -1129,7 +1282,8 @@ class LyricsOverlayService : Service() {
         val artistView =
             TextView(this).apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(0xFF9EB1C2.toInt())
+                setTextColor(0xFFC5D5E4.toInt())
+                setShadowLayer(shadowRadius, 0f, shadowDy, 0xBB000000.toInt())
                 setSingleLine(true)
                 ellipsize = TextUtils.TruncateAt.END
                 text = cachedArtist.ifBlank { "BiliMusic" }
@@ -1150,6 +1304,20 @@ class LyricsOverlayService : Service() {
         return row
     }
 
+    /**
+     * Draws vertical fading edges at the RecyclerView's outer top/bottom bounds rather than
+     * inside its vertical centering padding (which would otherwise fade out the middle lines).
+     */
+    private class EdgeFadeRecyclerView(
+        context: Context,
+    ) : RecyclerView(context) {
+        override fun isPaddingOffsetRequired(): Boolean = true
+
+        override fun getTopPaddingOffset(): Int = -paddingTop
+
+        override fun getBottomPaddingOffset(): Int = paddingBottom
+    }
+
     private fun buildLyricsContainer(): FrameLayout {
         val host = FrameLayout(this)
         val lyricAdapter =
@@ -1164,13 +1332,13 @@ class LyricsOverlayService : Service() {
         adapter = lyricAdapter
 
         val list =
-            RecyclerView(this).apply {
+            EdgeFadeRecyclerView(this).apply {
                 layoutManager = LinearLayoutManager(this@LyricsOverlayService)
                 adapter = lyricAdapter
                 clipToPadding = false
                 overScrollMode = View.OVER_SCROLL_NEVER
                 isVerticalFadingEdgeEnabled = true
-                setFadingEdgeLength(dp(44))
+                setFadingEdgeLength(dp(36))
                 itemAnimator = null
                 addOnScrollListener(
                     object : RecyclerView.OnScrollListener() {
@@ -1201,50 +1369,18 @@ class LyricsOverlayService : Service() {
             TextView(this).apply {
                 gravity = Gravity.CENTER
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setTextColor(0xFF9EB1C2.toInt())
+                setTextColor(0xFFC5D5E4.toInt())
+                setShadowLayer(dp(2).toFloat(), 0f, dp(1).toFloat(), 0xBB000000.toInt())
                 text = "暂无歌词"
             }
         emptyTextView = empty
         host.addView(empty, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-
-        val fadeHeight = dp(36)
-        val fadeColor = backgroundColorForOpacity(backgroundOpacity)
-        val topFade =
-            View(this).apply {
-                background =
-                    GradientDrawable(
-                        GradientDrawable.Orientation.TOP_BOTTOM,
-                        intArrayOf(fadeColor, CARD_BASE_RGB),
-                    )
-            }
-        val bottomFade =
-            View(this).apply {
-                background =
-                    GradientDrawable(
-                        GradientDrawable.Orientation.BOTTOM_TOP,
-                        intArrayOf(fadeColor, CARD_BASE_RGB),
-                    )
-            }
-        topFadeView = topFade
-        bottomFadeView = bottomFade
-        host.addView(topFade, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, fadeHeight, Gravity.TOP))
-        host.addView(bottomFade, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, fadeHeight, Gravity.BOTTOM))
         return host
     }
 
     private fun applyAppearance() {
         val bgColor = backgroundColorForOpacity(backgroundOpacity)
         cardBackgroundDrawable?.setColor(bgColor)
-        topFadeView?.background =
-            GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(bgColor, CARD_BASE_RGB),
-            )
-        bottomFadeView?.background =
-            GradientDrawable(
-                GradientDrawable.Orientation.BOTTOM_TOP,
-                intArrayOf(bgColor, CARD_BASE_RGB),
-            )
         val widthPx = windowParams?.width ?: dp(300)
         updateAdaptiveFontScale(widthPx)
     }
@@ -1398,7 +1534,8 @@ class LyricsOverlayService : Service() {
         lockButton?.setImageResource(if (locked) R.drawable.ic_overlay_lock else R.drawable.ic_overlay_unlock)
         lockButton?.contentDescription = if (locked) "已锁定触摸穿透" else "锁定悬浮窗"
         controlBar?.alpha = if (locked) 0.35f else 1f
-        resizeHandleView?.visibility = if (locked) View.GONE else View.VISIBLE
+        val handleVisibility = if (locked) View.GONE else View.VISIBLE
+        resizeHandleViews.forEach { it.visibility = handleVisibility }
         refreshNotification()
     }
 
@@ -1439,11 +1576,9 @@ class LyricsOverlayService : Service() {
         }
         rootFrame = null
         cardBackgroundDrawable = null
-        topFadeView = null
-        bottomFadeView = null
         windowParams = null
         controlBar = null
-        resizeHandleView = null
+        resizeHandleViews.clear()
         playPauseButton = null
         lockButton = null
         coverImageView = null

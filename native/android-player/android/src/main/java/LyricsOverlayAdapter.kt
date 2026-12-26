@@ -133,8 +133,10 @@ internal class LyricsOverlayAdapter(
         viewType: Int,
     ): LineViewHolder {
         val context = parent.context
-        val padH = dp(context, 14)
+        val padH = dp(context, 18)
         val padV = dp(context, 8)
+        val shadowRadius = dp(context, 3).toFloat()
+        val shadowDy = dp(context, 1).toFloat()
         val container =
             LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -150,6 +152,7 @@ internal class LyricsOverlayAdapter(
             TextView(context).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 setLineSpacing(dp(context, 2).toFloat(), 1.08f)
+                setShadowLayer(shadowRadius, 0f, shadowDy, 0xCC000000.toInt())
                 layoutParams =
                     LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -160,6 +163,7 @@ internal class LyricsOverlayAdapter(
             TextView(context).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 setLineSpacing(dp(context, 1).toFloat(), 1.05f)
+                setShadowLayer(shadowRadius, 0f, shadowDy, 0xBB000000.toInt())
                 visibility = View.GONE
                 layoutParams =
                     LinearLayout

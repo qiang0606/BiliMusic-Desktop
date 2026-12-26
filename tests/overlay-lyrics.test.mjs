@@ -37,6 +37,8 @@ test('overlay_lyrics command is wired across build.rs, default permissions, mani
   assert.match(serviceKt, /0\.72f/)
   assert.match(serviceKt, /0\.40f/)
   assert.match(serviceKt, /resizeFromBottomRight/)
+  assert.match(serviceKt, /resizeOverlay/)
+  assert.match(serviceKt, /EdgeFadeRecyclerView/)
   assert.match(serviceKt, /onConfigurationChanged/)
   assert.match(serviceKt, /FLAG_NOT_TOUCHABLE/)
   assert.match(serviceKt, /Gravity\.TOP or Gravity\.END/)
