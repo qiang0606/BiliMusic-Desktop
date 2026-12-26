@@ -1,5 +1,5 @@
 import {useEffect} from 'react'
-import {Columns2, LoaderCircle, LockKeyhole, LockKeyholeOpen} from '../../shared/icons'
+import {Columns2, Eye, EyeOff, LoaderCircle, LockKeyhole, LockKeyholeOpen} from '../../shared/icons'
 import {
   configureOverlay,
   hideOverlay,
@@ -8,6 +8,7 @@ import {
   OVERLAY_FONT_SCALE_MAX,
   OVERLAY_FONT_SCALE_MIN,
   overlayLyricsStatus,
+  setOverlayHidden,
   setOverlayLocked,
   showOverlay,
   useOverlayLyrics
@@ -15,7 +16,7 @@ import {
 import {isAndroid} from '../../services/platform'
 
 export function CarOverlayLyricsSettings() {
-  const {visible, locked, busy, fontScalePercent, backgroundOpacity, error} = useOverlayLyrics()
+  const {visible, locked, hidden, busy, fontScalePercent, backgroundOpacity, error} = useOverlayLyrics()
   useEffect(() => {
     if (!isAndroid) return
     void overlayLyricsStatus().catch(() => undefined)
@@ -36,11 +37,25 @@ export function CarOverlayLyricsSettings() {
       /* Best-effort lock toggle. */
     }
   }
+  const toggleHidden = async () => {
+    if (locked) return
+    try {
+      await setOverlayHidden(!hidden)
+    } catch {
+      /* Best-effort hide/show toggle. */
+    }
+  }
   const updateFontScale = (value: number) => {
     void configureOverlay({fontScalePercent: value}).catch(() => undefined)
   }
   const updateBackgroundOpacity = (value: number) => {
     void configureOverlay({backgroundOpacity: value}).catch(() => undefined)
+  }
+  let statusDescription = '在导航等其他应用上方显示竖向多行滚动歌词，自动适配车机横屏与手机竖屏'
+  if (visible) {
+    if (locked) statusDescription = '已开启 · 已锁定触摸穿透（锁定时不可隐藏，可在通知栏或此处解锁）'
+    else if (hidden) statusDescription = '已开启 · 当前已隐藏为边缘「词」悬浮标，点击悬浮标或下方可恢复显示'
+    else statusDescription = '已开启 · 横竖屏自适应，支持顶部拖动、左右/底部缩放与一键隐藏'
   }
   return (
     <section className="settings-card car-overlay-lyrics-setting">
@@ -49,7 +64,7 @@ export function CarOverlayLyricsSettings() {
       </div>
       <div>
         <strong id="car-overlay-lyrics-label">开启车机竖向悬浮歌词</strong>
-        <small>{visible ? (locked ? '已开启 · 已锁定触摸穿透（可在通知栏或此处解锁）' : '已开启 · 横竖屏自适应，支持顶部拖动与右下角缩放') : '在导航等其他应用上方显示竖向多行滚动歌词，自动适配车机横屏与手机竖屏'}</small>
+        <small>{statusDescription}</small>
         <div style={{marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px'}}>
           <label style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', fontSize: '13px'}}>
             <span>悬浮歌词字号 ({fontScalePercent}%)</span>
@@ -77,8 +92,12 @@ export function CarOverlayLyricsSettings() {
           </label>
         </div>
         {visible && (
-          <div style={{marginTop: '8px'}}>
-            <button type="button" className="ui-btn ui-btn-ghost" aria-pressed={locked} onClick={() => void toggleLock()}>
+          <div style={{marginTop: '8px', display: 'flex', flexWrap: 'wrap', gap: '8px'}}>
+            <button type="button" className="ui-btn ui-btn-ghost" aria-pressed={hidden} disabled={locked} onClick={() => void toggleHidden()}>
+              {hidden ? <Eye size={15} /> : <EyeOff size={15} />}
+              <span>{hidden ? '显示悬浮窗' : '隐藏悬浮窗'}</span>
+            </button>
+            <button type="button" className="ui-btn ui-btn-ghost" aria-pressed={locked} disabled={hidden} onClick={() => void toggleLock()}>
               {locked ? <LockKeyholeOpen size={15} /> : <LockKeyhole size={15} />}
               <span>{locked ? '解除触摸穿透锁定' : '锁定悬浮窗（触摸穿透）'}</span>
             </button>

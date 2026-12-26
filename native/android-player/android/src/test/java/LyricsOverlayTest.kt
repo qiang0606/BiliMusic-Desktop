@@ -170,4 +170,10 @@ class LyricsOverlayTest {
         assertTrue(computeAdaptiveOverlayFontScale(360f, 100) > computeAdaptiveOverlayFontScale(240f, 100))
         assertTrue(computeAdaptiveOverlayFontScale(300f, 130) > computeAdaptiveOverlayFontScale(300f, 80))
     }
+
+    @Test
+    fun hidingOverlayIsDisabledWhileLocked() {
+        assertTrue(LyricsOverlayService.canHideOverlay(locked = false))
+        assertEquals(false, LyricsOverlayService.canHideOverlay(locked = true))
+    }
 }

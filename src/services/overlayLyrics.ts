@@ -29,6 +29,7 @@ export type OverlayLyricsStatus = {
   supported: boolean
   visible: boolean
   locked: boolean
+  hidden?: boolean
   permissionRequired?: boolean
   fontScalePercent?: number
   backgroundOpacity?: number
@@ -39,6 +40,7 @@ export type OverlayLyricsNativeEvent = {
   action: 'state' | 'seek' | 'previous' | 'toggle' | 'next'
   visible?: boolean
   locked?: boolean
+  hidden?: boolean
   positionMs?: number
 }
 
@@ -80,6 +82,7 @@ const UNSUPPORTED_STATUS: OverlayLyricsStatus = {
   supported: false,
   visible: false,
   locked: false,
+  hidden: false,
   reason: '仅支持在 Android 客户端中开启'
 }
 
@@ -88,6 +91,7 @@ const overlayCommand = (data: object) => invoke<OverlayLyricsStatus>('plugin:and
 export const useOverlayLyrics = create<{
   visible: boolean
   locked: boolean
+  hidden: boolean
   busy: boolean
   permissionRequired: boolean
   fontScalePercent: number
@@ -96,6 +100,7 @@ export const useOverlayLyrics = create<{
 }>(() => ({
   visible: false,
   locked: false,
+  hidden: false,
   busy: false,
   permissionRequired: false,
   fontScalePercent: readStoredInt(FONT_SCALE_STORAGE_KEY, OVERLAY_FONT_SCALE_MIN, OVERLAY_FONT_SCALE_MAX, OVERLAY_FONT_SCALE_DEFAULT),
@@ -107,6 +112,7 @@ function applyStatus(status: OverlayLyricsStatus) {
   useOverlayLyrics.setState(previous => ({
     visible: Boolean(status.visible),
     locked: Boolean(status.locked),
+    hidden: Boolean(status.visible) && Boolean(status.hidden),
     permissionRequired: Boolean(status.permissionRequired),
     fontScalePercent: status.fontScalePercent !== undefined ? clampNumber(status.fontScalePercent, OVERLAY_FONT_SCALE_MIN, OVERLAY_FONT_SCALE_MAX, previous.fontScalePercent) : previous.fontScalePercent,
     backgroundOpacity: status.backgroundOpacity !== undefined ? clampNumber(status.backgroundOpacity, OVERLAY_BG_OPACITY_MIN, OVERLAY_BG_OPACITY_MAX, previous.backgroundOpacity) : previous.backgroundOpacity
@@ -180,6 +186,19 @@ export async function setOverlayLocked(locked: boolean): Promise<OverlayLyricsSt
   return status
 }
 
+export async function setOverlayHidden(hidden: boolean): Promise<OverlayLyricsStatus> {
+  if (!isAndroid) return UNSUPPORTED_STATUS
+  if (hidden && useOverlayLyrics.getState().locked) {
+    return {...useOverlayLyrics.getState(), supported: true, reason: '悬浮窗已锁定，请先解锁后再隐藏'}
+  }
+  const status = await overlayCommand({action: 'setOverlayHidden', hidden})
+  applyStatus(status)
+  if (!status.hidden && status.visible) {
+    window.dispatchEvent(new Event('bilimusic-car-overlay-change'))
+  }
+  return status
+}
+
 export async function configureOverlay(config: OverlayAppearanceConfig): Promise<OverlayLyricsStatus> {
   const current = useOverlayLyrics.getState()
   const nextFont = config.fontScalePercent !== undefined ? clampNumber(config.fontScalePercent, OVERLAY_FONT_SCALE_MIN, OVERLAY_FONT_SCALE_MAX, current.fontScalePercent) : current.fontScalePercent
@@ -241,7 +260,8 @@ export function observeOverlayLyrics(onEvent: (event: OverlayLyricsNativeEvent) 
         if (payload.action === 'state') {
           useOverlayLyrics.setState({
             ...(payload.visible !== undefined ? {visible: Boolean(payload.visible)} : {}),
-            ...(payload.locked !== undefined ? {locked: Boolean(payload.locked)} : {})
+            ...(payload.locked !== undefined ? {locked: Boolean(payload.locked)} : {}),
+            ...(payload.hidden !== undefined ? {hidden: Boolean(payload.hidden)} : {})
           })
         }
         onEvent(payload)
@@ -266,6 +286,7 @@ export const overlayLyrics = {
   showOverlay,
   hideOverlay,
   setOverlayLocked,
+  setOverlayHidden,
   configureOverlay,
   updateTrackMeta,
   updateLyrics,

@@ -55,6 +55,14 @@ internal object LyricsOverlayBridge {
                 LyricsOverlayService.setLocked(appContext, args.optBoolean("locked", false))
             }
 
+            "setOverlayHidden" -> {
+                val wantHidden = args.optBoolean("hidden", false)
+                if (wantHidden && !LyricsOverlayService.canHideOverlay(LyricsOverlayService.isLocked)) {
+                    return status(appContext).put("reason", "悬浮窗已锁定，请先解锁后再隐藏")
+                }
+                LyricsOverlayService.setHidden(appContext, wantHidden)
+            }
+
             "configureOverlay" -> {
                 val fontScalePercent = if (args.has("fontScalePercent")) args.optInt("fontScalePercent", 100) else null
                 val backgroundOpacity = if (args.has("backgroundOpacity")) args.optInt("backgroundOpacity", 85) else null
@@ -106,6 +114,7 @@ internal object LyricsOverlayBridge {
             .put("supported", true)
             .put("visible", LyricsOverlayService.isVisible)
             .put("locked", LyricsOverlayService.isLocked)
+            .put("hidden", LyricsOverlayService.isHidden)
             .put("permissionRequired", !Settings.canDrawOverlays(context))
             .put("fontScalePercent", appearance.first)
             .put("backgroundOpacity", appearance.second)
@@ -114,12 +123,14 @@ internal object LyricsOverlayBridge {
     internal fun emitState(
         visible: Boolean,
         locked: Boolean,
+        hidden: Boolean = false,
     ) {
         listener?.invoke(
             JSObject()
                 .put("action", "state")
                 .put("visible", visible)
-                .put("locked", locked),
+                .put("locked", locked)
+                .put("hidden", hidden),
         )
     }
 

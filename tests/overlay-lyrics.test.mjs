@@ -28,10 +28,11 @@ test('overlay_lyrics command is wired across build.rs, default permissions, mani
   assert.match(manifestXml, /android:name="app\.bilimusic\.player\.LyricsOverlayService"[\s\S]*?android:foregroundServiceType="mediaPlayback"/)
   assert.match(bridgeKt, /Settings\.canDrawOverlays/)
   assert.match(bridgeKt, /"configureOverlay"/)
+  assert.match(bridgeKt, /"setOverlayHidden"/)
   // API 28 compatibility guards
   assert.match(serviceKt, /Build\.VERSION\.SDK_INT\s*>=\s*Build\.VERSION_CODES\.Q[\s\S]*?FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK/)
   assert.match(serviceKt, /Build\.VERSION\.SDK_INT\s*>=\s*Build\.VERSION_CODES\.R[\s\S]*?currentWindowMetrics/)
-  // Adaptive landscape/portrait ratios, orientation persistence, resize handle, and touch-through lock
+  // Adaptive landscape/portrait ratios, orientation persistence, resize handle, hide/show, and touch-through lock
   assert.match(serviceKt, /0\.22f/)
   assert.match(serviceKt, /0\.68f/)
   assert.match(serviceKt, /0\.72f/)
@@ -39,6 +40,8 @@ test('overlay_lyrics command is wired across build.rs, default permissions, mani
   assert.match(serviceKt, /resizeFromBottomRight/)
   assert.match(serviceKt, /resizeOverlay/)
   assert.match(serviceKt, /EdgeFadeRecyclerView/)
+  assert.match(serviceKt, /canHideOverlay/)
+  assert.match(serviceKt, /createCollapsedBadge/)
   assert.match(serviceKt, /onConfigurationChanged/)
   assert.match(serviceKt, /FLAG_NOT_TOUCHABLE/)
   assert.match(serviceKt, /Gravity\.TOP or Gravity\.END/)

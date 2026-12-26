@@ -105,7 +105,7 @@ export function createOverlayLyricsSync() {
       void player.next()
     } else if (event.action === 'toggle') {
       void player.toggle()
-    } else if (event.action === 'state' && event.visible && lastInput) {
+    } else if (event.action === 'state' && event.visible && !event.hidden && lastInput) {
       push({...lastInput, positionSeconds: playbackClock()}, true)
     }
   })

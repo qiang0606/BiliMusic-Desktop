@@ -96,6 +96,8 @@ class LyricsOverlayService : Service() {
 
         const val ACTION_SHOW = "app.bilimusic.player.car_overlay.SHOW"
         const val ACTION_HIDE = "app.bilimusic.player.car_overlay.HIDE"
+        const val ACTION_HIDE_PANEL = "app.bilimusic.player.car_overlay.HIDE_PANEL"
+        const val ACTION_SHOW_PANEL = "app.bilimusic.player.car_overlay.SHOW_PANEL"
         const val ACTION_LOCK = "app.bilimusic.player.car_overlay.LOCK"
         const val ACTION_UNLOCK = "app.bilimusic.player.car_overlay.UNLOCK"
         const val ACTION_TOGGLE_LOCK = "app.bilimusic.player.car_overlay.TOGGLE_LOCK"
@@ -144,12 +146,18 @@ class LyricsOverlayService : Service() {
             private set
 
         @Volatile
+        var isHidden: Boolean = false
+            private set
+
+        @Volatile
         var fontScalePercent: Int = DEFAULT_FONT_SCALE_PERCENT
             private set
 
         @Volatile
         var backgroundOpacity: Int = DEFAULT_BG_OPACITY
             private set
+
+        internal fun canHideOverlay(locked: Boolean): Boolean = !locked
 
         private var cachedTitle: String = "BiliMusic"
         private var cachedArtist: String = ""
@@ -378,18 +386,21 @@ class LyricsOverlayService : Service() {
 
         fun show(context: Context) {
             isVisible = true
+            isHidden = false
             try {
                 val intent = Intent(context, LyricsOverlayService::class.java).setAction(ACTION_SHOW)
                 ContextCompat.startForegroundService(context, intent)
             } catch (error: Throwable) {
                 isVisible = false
-                LyricsOverlayBridge.emitState(visible = false, locked = isLocked)
+                isHidden = false
+                LyricsOverlayBridge.emitState(visible = false, locked = isLocked, hidden = false)
                 throw error
             }
         }
 
         fun hide(context: Context) {
             isVisible = false
+            isHidden = false
             val running = instance
             if (running != null) {
                 if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -398,7 +409,7 @@ class LyricsOverlayService : Service() {
                     mainHandler.post { running.closeAndStop() }
                 }
             } else {
-                LyricsOverlayBridge.emitState(visible = false, locked = isLocked)
+                LyricsOverlayBridge.emitState(visible = false, locked = isLocked, hidden = false)
                 context.stopService(Intent(context, LyricsOverlayService::class.java))
             }
         }
@@ -407,6 +418,8 @@ class LyricsOverlayService : Service() {
             context: Context,
             locked: Boolean,
         ) {
+            // Do not allow locking while hidden so the collapsed restore badge always remains tappable.
+            if (locked && isHidden) return
             isLocked = locked
             context
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -415,8 +428,28 @@ class LyricsOverlayService : Service() {
                 .apply()
             mainHandler.post {
                 instance?.applyLockState(locked)
-                LyricsOverlayBridge.emitState(visible = isVisible, locked = isLocked)
+                LyricsOverlayBridge.emitState(visible = isVisible, locked = isLocked, hidden = isHidden)
             }
+        }
+
+        fun setHidden(
+            context: Context,
+            hidden: Boolean,
+        ): Boolean {
+            if (!isVisible) return false
+            // Hiding is explicitly disabled while locked.
+            if (hidden && !canHideOverlay(isLocked)) return false
+            isHidden = hidden
+            val apply: () -> Unit = {
+                instance?.applyHiddenState(hidden)
+                LyricsOverlayBridge.emitState(visible = isVisible, locked = isLocked, hidden = isHidden)
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                apply()
+            } else {
+                mainHandler.post(apply)
+            }
+            return true
         }
 
         fun updateTrackMeta(
@@ -459,9 +492,12 @@ class LyricsOverlayService : Service() {
     private var rootFrame: FrameLayout? = null
     private var cardBackgroundDrawable: GradientDrawable? = null
     private var windowParams: WindowManager.LayoutParams? = null
+    private var collapsedBadge: View? = null
+    private var collapsedParams: WindowManager.LayoutParams? = null
     private var controlBar: LinearLayout? = null
     private val resizeHandleViews = mutableListOf<View>()
     private var playPauseButton: ImageButton? = null
+    private var hideButton: ImageButton? = null
     private var lockButton: ImageButton? = null
     private var coverImageView: ImageView? = null
     private var titleTextView: TextView? = null
@@ -477,7 +513,7 @@ class LyricsOverlayService : Service() {
     private val tickRunnable =
         object : Runnable {
             override fun run() {
-                if (!isVisible) return
+                if (!isVisible || isHidden) return
                 updateActiveLyricLine(smooth = true)
                 if (cachedPlaying) {
                     handler.postDelayed(this, TICK_INTERVAL_MS)
@@ -505,6 +541,16 @@ class LyricsOverlayService : Service() {
             ACTION_HIDE -> {
                 closeAndStop()
                 return START_NOT_STICKY
+            }
+
+            ACTION_HIDE_PANEL -> {
+                setHidden(this, true)
+                return START_STICKY
+            }
+
+            ACTION_SHOW_PANEL -> {
+                setHidden(this, false)
+                return START_STICKY
             }
 
             ACTION_UNLOCK -> {
@@ -536,6 +582,8 @@ class LyricsOverlayService : Service() {
             return START_NOT_STICKY
         }
 
+        isHidden = false
+        removeCollapsedBadge()
         val foregroundStarted =
             runCatching {
                 startOverlayForeground()
@@ -559,7 +607,7 @@ class LyricsOverlayService : Service() {
         applyPlaybackState()
         applyAppearance()
         applyLockState(isLocked)
-        LyricsOverlayBridge.emitState(visible = true, locked = isLocked)
+        LyricsOverlayBridge.emitState(visible = true, locked = isLocked, hidden = false)
         return START_STICKY
     }
 
@@ -573,18 +621,22 @@ class LyricsOverlayService : Service() {
         handler.removeCallbacksAndMessages(null)
         coverTask?.cancel(true)
         coverTask = null
+        removeCollapsedBadge()
         removeOverlayWindow()
         isVisible = false
+        isHidden = false
         if (instance === this) instance = null
-        LyricsOverlayBridge.emitState(visible = false, locked = isLocked)
+        LyricsOverlayBridge.emitState(visible = false, locked = isLocked, hidden = false)
         super.onDestroy()
     }
 
     private fun closeAndStop() {
         handler.removeCallbacks(tickRunnable)
+        removeCollapsedBadge()
         removeOverlayWindow()
         isVisible = false
-        LyricsOverlayBridge.emitState(visible = false, locked = isLocked)
+        isHidden = false
+        LyricsOverlayBridge.emitState(visible = false, locked = isLocked, hidden = false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -603,7 +655,7 @@ class LyricsOverlayService : Service() {
                 "车机悬浮歌词",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "保持悬浮歌词在导航与其他应用上方运行，并提供锁定/解锁入口"
+                description = "保持悬浮歌词在导航与其他应用上方运行，并提供隐藏/显示与锁定解锁入口"
                 setShowBadge(false)
             }
         manager.createNotificationChannel(channel)
@@ -637,31 +689,50 @@ class LyricsOverlayService : Service() {
                 Intent(this, LyricsOverlayService::class.java).setAction(ACTION_HIDE),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+        val toggleVisibilityIntent =
+            PendingIntent.getService(
+                this,
+                13,
+                Intent(this, LyricsOverlayService::class.java).setAction(if (isHidden) ACTION_SHOW_PANEL else ACTION_HIDE_PANEL),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
         val statusText =
-            if (isLocked) {
-                "悬浮窗已锁定（触摸穿透中），点击下方可解锁"
-            } else {
-                "悬浮窗运行中，可拖动、缩放或点击下方锁定穿透"
+            when {
+                isLocked -> "悬浮窗已锁定（触摸穿透中，不可隐藏），点击下方可解锁"
+                isHidden -> "悬浮窗已隐藏，点击屏幕「词」悬浮标或下方可恢复显示"
+                else -> "悬浮窗运行中，可拖动、缩放、隐藏或锁定穿透"
             }
-        return NotificationCompat
-            .Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_music_notification)
-            .setContentTitle(cachedTitle.ifBlank { "BiliMusic 悬浮歌词" })
-            .setContentText(statusText)
-            .setContentIntent(contentIntent)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .addAction(
+        val builder =
+            NotificationCompat
+                .Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_music_notification)
+                .setContentTitle(cachedTitle.ifBlank { "BiliMusic 悬浮歌词" })
+                .setContentText(statusText)
+                .setContentIntent(contentIntent)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+        if (!isLocked) {
+            builder.addAction(
+                if (isHidden) R.drawable.ic_overlay_show else R.drawable.ic_overlay_hide,
+                if (isHidden) "显示悬浮窗" else "隐藏悬浮窗",
+                toggleVisibilityIntent,
+            )
+        }
+        if (!isHidden) {
+            builder.addAction(
                 if (isLocked) R.drawable.ic_overlay_unlock else R.drawable.ic_overlay_lock,
                 if (isLocked) "解锁悬浮窗" else "锁定悬浮窗",
                 lockActionIntent,
-            ).addAction(
-                R.drawable.ic_overlay_close,
-                "关闭悬浮窗",
-                closeIntent,
-            ).build()
+            )
+        }
+        builder.addAction(
+            R.drawable.ic_overlay_close,
+            "关闭悬浮窗",
+            closeIntent,
+        )
+        return builder.build()
     }
 
     private fun startOverlayForeground() {
@@ -1008,7 +1079,7 @@ class LyricsOverlayService : Service() {
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), dp(8), dp(8), dp(4))
+                setPadding(dp(10), dp(8), dp(6), dp(4))
             }
 
         val dragZone =
@@ -1025,7 +1096,7 @@ class LyricsOverlayService : Service() {
                     }
                 addView(
                     handlePill,
-                    FrameLayout.LayoutParams(dp(34), dp(4), Gravity.CENTER_VERTICAL or Gravity.START),
+                    FrameLayout.LayoutParams(dp(26), dp(4), Gravity.CENTER_VERTICAL or Gravity.START),
                 )
             }
         attachDragListener(dragZone, params, wm, shell)
@@ -1043,6 +1114,10 @@ class LyricsOverlayService : Service() {
             createToolbarButton(R.drawable.ic_widget_next, "下一首") {
                 LyricsOverlayBridge.dispatchControl("next")
             }
+        val hideBtn =
+            createToolbarButton(R.drawable.ic_overlay_hide, "隐藏悬浮窗") {
+                if (!isLocked) setHidden(this, true)
+            }
         val lockBtn =
             createToolbarButton(R.drawable.ic_overlay_unlock, "锁定悬浮窗") {
                 setLocked(this, !isLocked)
@@ -1053,10 +1128,12 @@ class LyricsOverlayService : Service() {
             }
 
         playPauseButton = playButton
+        hideButton = hideBtn
         lockButton = lockBtn
         bar.addView(prevButton)
         bar.addView(playButton)
         bar.addView(nextButton)
+        bar.addView(hideBtn)
         bar.addView(lockBtn)
         bar.addView(closeButton)
         return bar
@@ -1067,10 +1144,11 @@ class LyricsOverlayService : Service() {
         description: String,
         onClick: () -> Unit,
     ): ImageButton {
-        val size = dp(34)
-        val pad = dp(7)
+        val width = dp(30)
+        val height = dp(32)
+        val pad = dp(6)
         return ImageButton(this).apply {
-            layoutParams = LinearLayout.LayoutParams(size, size).apply { marginStart = dp(2) }
+            layoutParams = LinearLayout.LayoutParams(width, height).apply { marginStart = dp(1) }
             setPadding(pad, pad, pad, pad)
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.TRANSPARENT)
@@ -1488,9 +1566,10 @@ class LyricsOverlayService : Service() {
 
     private fun applyPlaybackState() {
         playPauseButton?.setImageResource(if (cachedPlaying) R.drawable.ic_widget_pause else R.drawable.ic_widget_play)
-        updateActiveLyricLine(smooth = true)
         handler.removeCallbacks(tickRunnable)
-        if (isVisible && cachedPlaying) {
+        if (!isVisible || isHidden) return
+        updateActiveLyricLine(smooth = true)
+        if (cachedPlaying) {
             handler.postDelayed(tickRunnable, TICK_INTERVAL_MS)
         }
     }
@@ -1515,6 +1594,178 @@ class LyricsOverlayService : Service() {
         )
     }
 
+    private fun applyHiddenState(hidden: Boolean) {
+        if (hidden) {
+            if (!canHideOverlay(isLocked)) {
+                isHidden = false
+                return
+            }
+            handler.removeCallbacks(tickRunnable)
+            removeOverlayWindow()
+            createCollapsedBadge()
+            refreshNotification()
+        } else {
+            removeCollapsedBadge()
+            if (rootFrame == null) {
+                createOverlayWindow()
+            }
+            if (rootFrame == null) {
+                closeAndStop()
+                return
+            }
+            applyTrackMeta(cachedTitle, cachedArtist, cachedCoverUrl)
+            applyLyrics(cachedLines)
+            applyPlaybackState()
+            applyAppearance()
+            applyLockState(isLocked)
+            refreshNotification()
+        }
+    }
+
+    private fun createCollapsedBadge() {
+        val wm = windowManager ?: return
+        if (collapsedBadge != null) return
+        val bounds = currentDisplayBounds()
+        val badgeSize = dp(44)
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefix = orientationPrefix(bounds.isLandscape)
+        val edgeMargin = dp(if (bounds.isLandscape) LANDSCAPE_EDGE_MARGIN_DP else PORTRAIT_EDGE_MARGIN_DP)
+        val defaultX = bounds.insetEnd + edgeMargin
+        val defaultY =
+            prefs.getInt("${prefix}_y", bounds.insetTop + (bounds.usableHeight * 0.2f).roundToInt())
+        val minX = bounds.insetEnd
+        val maxX = (bounds.screenWidth - bounds.insetStart - badgeSize).coerceAtLeast(minX)
+        val minY = bounds.insetTop
+        val maxY = (bounds.screenHeight - bounds.insetBottom - badgeSize).coerceAtLeast(minY)
+        val startX = prefs.getInt("${prefix}_badge_x", defaultX).coerceIn(minX, maxX)
+        val startY = prefs.getInt("${prefix}_badge_y", defaultY).coerceIn(minY, maxY)
+
+        val windowType =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+        val params =
+            WindowManager
+                .LayoutParams(
+                    badgeSize,
+                    badgeSize,
+                    windowType,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.END
+                    x = startX
+                    y = startY
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
+                }
+
+        val badgeBg =
+            GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xD90E1621.toInt())
+                setStroke(dp(1), 0xAA7AF2E4.toInt())
+            }
+        val badge =
+            TextView(this).apply {
+                text = "词"
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setTextColor(0xFF7AF2E4.toInt())
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setShadowLayer(dp(2).toFloat(), 0f, dp(1).toFloat(), 0xCC000000.toInt())
+                background = badgeBg
+                elevation = dp(10).toFloat()
+                contentDescription = "显示悬浮歌词"
+            }
+
+        val touchSlop = dp(6)
+        var initialX = 0
+        var initialY = 0
+        var downX = 0f
+        var downY = 0f
+        var dragging = false
+        badge.setOnTouchListener { _, event ->
+            val currentBounds = currentDisplayBounds()
+            val curMinX = currentBounds.insetEnd
+            val curMaxX = (currentBounds.screenWidth - currentBounds.insetStart - badgeSize).coerceAtLeast(curMinX)
+            val curMinY = currentBounds.insetTop
+            val curMaxY = (currentBounds.screenHeight - currentBounds.insetBottom - badgeSize).coerceAtLeast(curMinY)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = params.x
+                    initialY = params.y
+                    downX = event.rawX
+                    downY = event.rawY
+                    dragging = false
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        params.x = (initialX - dx).roundToInt().coerceIn(curMinX, curMaxX)
+                        params.y = (initialY + dy).roundToInt().coerceIn(curMinY, curMaxY)
+                        runCatching { wm.updateViewLayout(badge, params) }
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        val margin = dp(if (currentBounds.isLandscape) LANDSCAPE_EDGE_MARGIN_DP else PORTRAIT_EDGE_MARGIN_DP)
+                        val midX = (curMinX + curMaxX) / 2
+                        params.x = if (params.x <= midX) (curMinX + margin).coerceAtMost(curMaxX) else (curMaxX - margin).coerceAtLeast(curMinX)
+                        params.y = params.y.coerceIn(curMinY, curMaxY)
+                        runCatching { wm.updateViewLayout(badge, params) }
+                        val curPrefix = orientationPrefix(currentBounds.isLandscape)
+                        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                            .edit()
+                            .putInt("${curPrefix}_badge_x", params.x)
+                            .putInt("${curPrefix}_badge_y", params.y)
+                            .apply()
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        setHidden(this, false)
+                    }
+                    dragging = false
+                    true
+                }
+
+                else -> false
+            }
+        }
+
+        runCatching {
+            wm.addView(badge, params)
+            collapsedBadge = badge
+            collapsedParams = params
+        }.onFailure { error ->
+            Log.e(TAG, "Failed to attach collapsed lyrics restore badge", error)
+            collapsedBadge = null
+            collapsedParams = null
+        }
+    }
+
+    private fun removeCollapsedBadge() {
+        val badge = collapsedBadge
+        val wm = windowManager
+        if (badge != null && wm != null) {
+            runCatching { wm.removeView(badge) }
+        }
+        collapsedBadge = null
+        collapsedParams = null
+    }
+
     private fun applyLockState(locked: Boolean) {
         val params = windowParams
         val root = rootFrame
@@ -1533,6 +1784,9 @@ class LyricsOverlayService : Service() {
         }
         lockButton?.setImageResource(if (locked) R.drawable.ic_overlay_lock else R.drawable.ic_overlay_unlock)
         lockButton?.contentDescription = if (locked) "已锁定触摸穿透" else "锁定悬浮窗"
+        hideButton?.isEnabled = !locked
+        hideButton?.alpha = if (locked) 0.28f else 1f
+        hideButton?.contentDescription = if (locked) "已锁定，不可隐藏悬浮窗" else "隐藏悬浮窗"
         controlBar?.alpha = if (locked) 0.35f else 1f
         val handleVisibility = if (locked) View.GONE else View.VISIBLE
         resizeHandleViews.forEach { it.visibility = handleVisibility }
@@ -1540,14 +1794,31 @@ class LyricsOverlayService : Service() {
     }
 
     private fun adaptWindowToDisplay() {
-        val params = windowParams ?: return
-        val root = rootFrame ?: return
         val wm = windowManager ?: return
         val bounds = currentDisplayBounds()
         val density = resources.displayMetrics.density
         val orientationChanged = lastLandscape != null && lastLandscape != bounds.isLandscape
         lastLandscape = bounds.isLandscape
 
+        val badge = collapsedBadge
+        val badgeParams = collapsedParams
+        if (badge != null && badgeParams != null) {
+            val size = badgeParams.width.coerceAtLeast(dp(44))
+            val minX = bounds.insetEnd
+            val maxX = (bounds.screenWidth - bounds.insetStart - size).coerceAtLeast(minX)
+            val minY = bounds.insetTop
+            val maxY = (bounds.screenHeight - bounds.insetBottom - size).coerceAtLeast(minY)
+            val clampedX = badgeParams.x.coerceIn(minX, maxX)
+            val clampedY = badgeParams.y.coerceIn(minY, maxY)
+            if (badgeParams.x != clampedX || badgeParams.y != clampedY) {
+                badgeParams.x = clampedX
+                badgeParams.y = clampedY
+                runCatching { wm.updateViewLayout(badge, badgeParams) }
+            }
+        }
+
+        val params = windowParams ?: return
+        val root = rootFrame ?: return
         val target =
             if (orientationChanged) {
                 loadGeometryForBounds(bounds)
@@ -1580,6 +1851,7 @@ class LyricsOverlayService : Service() {
         controlBar = null
         resizeHandleViews.clear()
         playPauseButton = null
+        hideButton = null
         lockButton = null
         coverImageView = null
         titleTextView = null
