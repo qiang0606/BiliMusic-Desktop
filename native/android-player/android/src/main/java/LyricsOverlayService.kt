@@ -333,16 +333,27 @@ class LyricsOverlayService : Service() {
         }
 
         fun show(context: Context) {
-            val intent = Intent(context, LyricsOverlayService::class.java).setAction(ACTION_SHOW)
-            ContextCompat.startForegroundService(context, intent)
+            isVisible = true
+            try {
+                val intent = Intent(context, LyricsOverlayService::class.java).setAction(ACTION_SHOW)
+                ContextCompat.startForegroundService(context, intent)
+            } catch (error: Throwable) {
+                isVisible = false
+                LyricsOverlayBridge.emitState(visible = false, locked = isLocked)
+                throw error
+            }
         }
 
         fun hide(context: Context) {
+            isVisible = false
             val running = instance
             if (running != null) {
-                mainHandler.post { running.closeAndStop() }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    running.closeAndStop()
+                } else {
+                    mainHandler.post { running.closeAndStop() }
+                }
             } else {
-                isVisible = false
                 LyricsOverlayBridge.emitState(visible = false, locked = isLocked)
                 context.stopService(Intent(context, LyricsOverlayService::class.java))
             }
@@ -483,17 +494,30 @@ class LyricsOverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        startOverlayForeground()
+        val foregroundStarted =
+            runCatching {
+                startOverlayForeground()
+            }.onFailure { error ->
+                Log.e(TAG, "Failed to promote LyricsOverlayService to foreground", error)
+            }.isSuccess
+        if (!foregroundStarted) {
+            closeAndStop()
+            return START_NOT_STICKY
+        }
         if (rootFrame == null) {
             createOverlayWindow()
         }
-        isVisible = rootFrame != null
+        if (rootFrame == null) {
+            closeAndStop()
+            return START_NOT_STICKY
+        }
+        isVisible = true
         applyTrackMeta(cachedTitle, cachedArtist, cachedCoverUrl)
         applyLyrics(cachedLines)
         applyPlaybackState()
         applyAppearance()
         applyLockState(isLocked)
-        LyricsOverlayBridge.emitState(visible = isVisible, locked = isLocked)
+        LyricsOverlayBridge.emitState(visible = true, locked = isLocked)
         return START_STICKY
     }
 
@@ -739,6 +763,9 @@ class LyricsOverlayService : Service() {
                     gravity = Gravity.TOP or Gravity.END
                     x = geometry.x
                     y = geometry.y
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
                 }
         windowParams = params
 

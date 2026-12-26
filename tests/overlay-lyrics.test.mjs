@@ -20,6 +20,7 @@ test('overlay_lyrics command is wired across build.rs, default permissions, mani
   assert.match(gradleKts, /minSdk\s*=\s*26/)
   assert.match(buildRs, /"overlay_lyrics"/)
   assert.match(defaultToml, /"allow-overlay-lyrics"/)
+  assert.match(pluginKt, /@Command\s+fun\s+overlayLyrics\(/)
   assert.match(pluginKt, /@Command\s+fun\s+overlay_lyrics\(/)
   assert.match(pluginKt, /LyricsOverlayBridge\.listener\s*=/)
   assert.match(manifestXml, /android\.permission\.SYSTEM_ALERT_WINDOW/)

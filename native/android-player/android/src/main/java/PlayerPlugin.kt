@@ -367,16 +367,26 @@ class PlayerPlugin(
         }
     }
 
+    // Tauri mobile IPC converts snake_case WebView commands to lowerCamelCase before dispatching
+    // to Android @Command methods, while keeping snake_case for ACL checks and direct callers.
+    @Command
+    fun overlayLyrics(invoke: Invoke) {
+        handleOverlayLyrics(invoke)
+    }
+
     @Command
     fun overlay_lyrics(invoke: Invoke) {
+        handleOverlayLyrics(invoke)
+    }
+
+    private fun handleOverlayLyrics(invoke: Invoke) {
         val args = invoke.parseArgs(LyricsArgs::class.java)
         activity.runOnUiThread {
             try {
                 invoke.resolve(JSObject(LyricsOverlayBridge.command(activity, args.data).toString()))
-            } catch (
-                _: Exception,
-            ) {
-                invoke.reject("无法操作车机悬浮歌词，请检查悬浮窗权限")
+            } catch (error: Exception) {
+                val detail = error.message?.takeIf { it.isNotBlank() }
+                invoke.reject(detail ?: "无法操作竖向悬浮歌词，请检查悬浮窗权限")
             }
         }
     }

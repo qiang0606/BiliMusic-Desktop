@@ -125,8 +125,12 @@ export async function overlayLyricsStatus(): Promise<OverlayLyricsStatus> {
 }
 
 function overlayErrorMessage(cause: unknown, fallback: string) {
-  if (typeof cause === 'string') return cause
-  if (cause instanceof Error) return cause.message
+  if (typeof cause === 'string' && cause.trim()) return cause
+  if (cause instanceof Error && cause.message.trim()) return cause.message
+  if (typeof cause === 'object' && cause !== null && 'message' in cause) {
+    const message = (cause as {message?: unknown}).message
+    if (typeof message === 'string' && message.trim()) return message
+  }
   return fallback
 }
 
