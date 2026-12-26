@@ -1,6 +1,9 @@
 fn main() {
     tauri_plugin::Builder::new(&[
-        "export_local_backup_to_directory", "pick_local_backup_from_directory", "lyrics",
+        "export_local_backup_to_directory",
+        "pick_local_backup_from_directory",
+        "lyrics",
+        "overlay_lyrics",
         "play",
         "queue",
         "control",

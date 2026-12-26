@@ -34,7 +34,7 @@ test('phone stays off TV launchers and the large APK has an independent manifest
   assert.match(large, /touchscreen" android:required="false"/)
   assert.match(large, /LEANBACK_LAUNCHER/)
   assert.match(large, /sensorLandscape/)
-  assert.match(large, /SYSTEM_ALERT_WINDOW" tools:node="remove"/)
+  assert.doesNotMatch(large, /SYSTEM_ALERT_WINDOW" tools:node="remove"/)
   assert.match(large, /android:banner="@drawable\/tv_banner"/)
 })
 test('car launchers keep the existing component and the WebView activity stays private', () => {

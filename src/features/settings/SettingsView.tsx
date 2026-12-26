@@ -21,6 +21,7 @@ import {useSyncAttention} from '../../services/syncAttention'
 import {TriangleAlert} from '../../shared/icons'
 import {ShortcutSettings} from './ShortcutSettings'
 import {FloatingLyricsSettings} from './FloatingLyricsSettings'
+import {CarOverlayLyricsSettings} from './CarOverlayLyricsSettings'
 import {DiagnosticsSettings} from './DiagnosticsSettings'
 import {FeedbackSettings} from './FeedbackSettings'
 import {UpdateSettings} from './UpdateSettings'
@@ -103,6 +104,7 @@ export function SettingsView({embedded = false, onOpenExtensions, onOpenPluginSe
           {isMobile && !isIOS && <AudioFocusSettings />}
           {isMobile && !isIOS && <SystemTitleLyricsSettings />}
           {!isIOS && !isOHOS && <FloatingLyricsSettings />}
+          {isAndroid && <CarOverlayLyricsSettings />}
           {!isMobile && <ShortcutSettings />}
         </div>
       </section>

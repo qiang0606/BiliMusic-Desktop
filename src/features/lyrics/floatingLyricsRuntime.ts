@@ -15,6 +15,7 @@ import {useThemeStore} from '../../services/theme'
 import {usePlayerStore, logicalPlaybackIdentity, playbackClock, nativeLyricPlaybackSession} from '../player/playerStore'
 import {getPlayerReadonlyState, subscribePlayerReadonly} from '../player/playerShell'
 import {createLyricPlaybackSnapshot, resolveLyricTimeline} from './lyricPresentation'
+import {createOverlayLyricsSync} from './overlayLyricsRuntime'
 import {subtitleScope, useSubtitleState} from './useBiliSubtitles'
 
 const NATIVE_WINDOW_THRESHOLD = 400
@@ -60,6 +61,8 @@ export function startFloatingLyrics() {
   let hostCancelled = false
   let stopPluginWindowHost: (() => void) | undefined
   const stop: (() => void)[] = []
+  const overlaySync = createOverlayLyricsSync()
+  stop.push(() => overlaySync.dispose())
   const onWindow = (type: string, callback: EventListener) => {
     window.addEventListener(type, callback)
     stop.push(() => window.removeEventListener(type, callback))
@@ -134,6 +137,19 @@ export function startFloatingLyrics() {
       alignment: style.alignment,
       language: style.language,
       capturedAt: Date.now()
+    }
+    if (isAndroid) {
+      overlaySync.push({
+        trackId: frame.id,
+        title: frame.title,
+        artist: frame.artist,
+        coverUrl: current?.coverUrl,
+        lines: sourceTimeline.lines,
+        biasMs: sourceTimeline.biasMs,
+        isPlaying: playback.playing,
+        rate: playback.rate,
+        positionSeconds: playback.clockSeconds()
+      })
     }
     if (isMobile) {
       // Native renderers read their own player's clock, even with JS suspended.

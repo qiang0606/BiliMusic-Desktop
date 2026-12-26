@@ -22,6 +22,7 @@ import {chooseDownload} from '../downloads/downloadRequest'
 import {storedLyricLines} from '../../domain/lyricTimeline'
 import {FloatingLyricsToggle} from './FloatingLyricsToggle'
 import {clearFloatingLyricsError, useFloatingLyrics} from '../../services/floatingLyrics'
+import {hideOverlay, showOverlay, useOverlayLyrics} from '../../services/overlayLyrics'
 import {WordLyric} from './WordLyric'
 import {useLyricClockIndex} from './useLyricClockIndex'
 import {touchDirection, type TouchDirection} from '../../shared/touchDirection'
@@ -36,7 +37,7 @@ import type {Collection} from '../../services/collections'
 import {MobilePlaybackRate, PlaybackRateEntry} from './MobilePlaybackRate'
 import {PlaybackSettings} from './PlaybackSettings'
 import {useBiliSubtitles} from './useBiliSubtitles'
-import {isMobile, isIOS, isOHOS} from '../../services/platform'
+import {isAndroid, isMobile, isIOS, isOHOS} from '../../services/platform'
 import {controlMobileAudio} from '../player/mobileAudio'
 import {lyricsKeepAwakeActive, useKeepScreenAwake} from '../player/keepAwake'
 import {formatDuration} from '../../shared/time'
@@ -235,6 +236,7 @@ export function LyricsView({
   const playbackSnapshot = useLyricPlaybackSnapshot({trackProgress: open && status !== 'playing'})
   const duration = playbackSnapshot.durationSeconds
   const floatingError = useFloatingLyrics(state => state.error)
+  const carOverlay = useOverlayLyrics()
 
   const [seasonOpen, setSeasonOpen] = useState(false)
   const [editing, setEditing] = useState<{track: Track; isCurrent: () => boolean} | null>(null)
@@ -1365,6 +1367,19 @@ export function LyricsView({
                 <RefreshCw size={16} />
                 {lyricsActionLabel}
               </button>
+              {isAndroid && (
+                <button
+                  role={isMobile ? undefined : 'menuitem'}
+                  disabled={carOverlay.busy}
+                  onClick={() => {
+                    close()
+                    void (carOverlay.visible ? hideOverlay() : showOverlay(true)).catch(() => undefined)
+                  }}
+                >
+                  <Captions size={16} />
+                  {carOverlay.visible ? '关闭车机竖向悬浮歌词' : '开启车机竖向悬浮歌词'}
+                </button>
+              )}
               <button
                 role={isMobile ? undefined : 'menuitem'}
                 disabled={Boolean(subtitles.lines) || (Boolean(chapter) && !chapter?.timed)}

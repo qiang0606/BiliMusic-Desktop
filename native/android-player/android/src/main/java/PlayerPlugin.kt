@@ -368,6 +368,20 @@ class PlayerPlugin(
     }
 
     @Command
+    fun overlay_lyrics(invoke: Invoke) {
+        val args = invoke.parseArgs(LyricsArgs::class.java)
+        activity.runOnUiThread {
+            try {
+                invoke.resolve(JSObject(LyricsOverlayBridge.command(activity, args.data).toString()))
+            } catch (
+                _: Exception,
+            ) {
+                invoke.reject("无法操作车机悬浮歌词，请检查悬浮窗权限")
+            }
+        }
+    }
+
+    @Command
     fun diagnostic_environment(invoke: Invoke) {
         val webview = runCatching { WebViewCompat.getCurrentWebViewPackage(activity) }.getOrNull()
         val webviewVersion = WebViewVersion.resolveChromiumVersion(activity, webview)
@@ -639,6 +653,7 @@ class PlayerPlugin(
             },
         )
         PlaybackService.listener = { event -> trigger("state", event) }
+        LyricsOverlayBridge.listener = { event -> trigger("overlayLyrics", event) }
         PlaybackService.controllerListener = { controller -> activity.mediaController = controller }
         PlaybackService.instance?.attachController()
     }

@@ -11,10 +11,9 @@ export function editionManifest(xml, large = false) {
     xml = xml.replace(/\s?<application/, '\n<uses-feature android:name="android.hardware.microphone" android:required="false" />\n<application')
   }
   if (!large) return xml
-  if (!xml.includes('xmlns:tools=')) xml = xml.replace('<manifest ', '<manifest xmlns:tools="http://schemas.android.com/tools" ')
   xml = xml.replace(
     /\s?<application/,
-    '\n<uses-feature android:name="android.software.leanback" android:required="false" />\n<uses-feature android:name="android.hardware.touchscreen" android:required="false" />\n<uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" tools:node="remove" />\n<application'
+    '\n<uses-feature android:name="android.software.leanback" android:required="false" />\n<uses-feature android:name="android.hardware.touchscreen" android:required="false" />\n<application'
   )
   xml = xml.replace(/<application\b[^>]*>/, tag => tag.replace(/\sandroid:banner="[^"]*"/g, '').replace('<application', '<application android:banner="@drawable/tv_banner"'))
   xml = xml.replace(/<activity\b[^>]*>/g, tag => (/android:name="[^"]*MainActivity"/.test(tag) ? tag.replace(/\sandroid:screenOrientation="[^"]*"/g, '').replace('<activity', '<activity android:screenOrientation="sensorLandscape"') : tag))

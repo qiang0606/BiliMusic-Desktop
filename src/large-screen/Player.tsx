@@ -15,7 +15,7 @@ import {fitMediaFrame, centeredLyricScroll, playerViewportLayout, lyricRowCount,
 import {progressKeyAction} from './playerNavigation'
 import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties} from 'react'
 import {useQuery, useQueryClient} from '@tanstack/react-query'
-import {ArrowLeft, Captions, Expand, Heart, ListMusic, ListVideo, LoaderCircle, Music2, Pause, Play, Settings2, SkipBack, SkipForward, Sparkles, Search, SlidersHorizontal, Timer, MessageSquareText, RefreshCw, X} from '../shared/icons'
+import {ArrowLeft, Captions, Columns2, Expand, Heart, ListMusic, ListVideo, LoaderCircle, Music2, Pause, Play, Settings2, SkipBack, SkipForward, Sparkles, Search, SlidersHorizontal, Timer, MessageSquareText, RefreshCw, X} from '../shared/icons'
 import {usePlayerStore, logicalPlaybackIdentity, playbackClock, playbackRates, reloadCurrentAudioSource} from '../features/player/playerStore'
 import {currentPlaybackSessionKey, playbackSessionKey} from '../features/player/playbackSession'
 import {PlaybackModeButton} from '../features/player/PlaybackModeButton'
@@ -41,6 +41,7 @@ import {useAutoLyricAlignment} from '../features/lyrics/useAutoLyricAlignment'
 import {roundedLyricBias} from '../features/lyrics/biasWriter'
 import {LyricsBackdrop} from '../features/lyrics/LyricsBackdrop'
 import {commandErrorMessage, getStoredLyrics, enrichStoredLyricLines, setStoredLyricsBias} from '../services/desktopApi'
+import {hideOverlay, showOverlay, useOverlayLyrics} from '../services/overlayLyrics'
 import {LyricBiasConflict, type StoredLyrics, type LyricLine} from '../domain/lyrics'
 import {accountEpoch} from '../services/accountScope'
 import {controlMobileAudio} from '../features/player/mobileAudio'
@@ -949,11 +950,21 @@ function LargeLyrics({track, toolsHost, density, fullStage}: {readonly track: Tr
     else container.scrollTop = next
     lastCentered.current = identity
   }, [timed, index, focusedIndex, lines, viewportWidth, viewportHeight, fontSize, rows, supplementMode, browseRevision, track.id, fullStage, lyricRange.windowed])
+  const carOverlay = useOverlayLyrics()
+  const toggleCarOverlay = () => {
+    void (carOverlay.visible ? hideOverlay() : showOverlay(true)).catch(() => undefined)
+  }
   const tools = (
     <div className="large-lyrics-tools">
       {!captions.lines && supplementModes.length > 1 && (
         <button className="large-supplement-toggle" aria-label={supplementLabel} title={supplementLabel} aria-pressed={supplementMode !== 'off'} onClick={cycleSupplement}>
           <span aria-hidden="true">{supplementMode === 'romanization' ? '音' : supplementMode === 'translation' ? '译' : '原'}</span>
+        </button>
+      )}
+      {isAndroid && (
+        <button aria-label={carOverlay.visible ? '关闭车机竖向悬浮歌词' : '开启车机竖向悬浮歌词'} aria-pressed={carOverlay.visible} disabled={carOverlay.busy} onClick={toggleCarOverlay}>
+          {carOverlay.busy ? <LoaderCircle className="spin" /> : <Columns2 />}
+          <span>{carOverlay.visible ? '悬浮词 · 开' : '悬浮词'}</span>
         </button>
       )}
       {!chapter && (

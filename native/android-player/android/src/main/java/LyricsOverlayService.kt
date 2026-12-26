@@ -1,0 +1,1431 @@
+package app.bilimusic.player
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.PixelFormat
+import android.graphics.Point
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.text.TextUtils
+import android.util.Log
+import android.util.LruCache
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+
+internal data class OverlayDisplayBounds(
+    val screenWidth: Int,
+    val screenHeight: Int,
+    val insetStart: Int,
+    val insetTop: Int,
+    val insetEnd: Int,
+    val insetBottom: Int,
+) {
+    val usableWidth: Int get() = (screenWidth - insetStart - insetEnd).coerceAtLeast(1)
+    val usableHeight: Int get() = (screenHeight - insetTop - insetBottom).coerceAtLeast(1)
+    val isLandscape: Boolean get() = usableWidth > usableHeight
+}
+
+internal data class OverlayGeometry(
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+)
+
+/**
+ * Foreground service hosting the vertical multi-line scrolling lyrics overlay
+ * adaptive across Android 9 (API 28) car head-units and Android 16 phones.
+ */
+class LyricsOverlayService : Service() {
+    companion object {
+        private const val TAG = "BiliMusicCarOverlay"
+        private const val PREFS_NAME = "bilimusic-car-overlay-lyrics"
+        private const val PREF_LOCKED = "windowLocked"
+        private const val PREF_FONT_SCALE = "fontScalePercent"
+        private const val PREF_BG_OPACITY = "backgroundOpacity"
+        private const val CHANNEL_ID = "bilimusic-car-overlay-lyrics"
+        private const val NOTIFICATION_ID = 1042
+
+        const val ACTION_SHOW = "app.bilimusic.player.car_overlay.SHOW"
+        const val ACTION_HIDE = "app.bilimusic.player.car_overlay.HIDE"
+        const val ACTION_LOCK = "app.bilimusic.player.car_overlay.LOCK"
+        const val ACTION_UNLOCK = "app.bilimusic.player.car_overlay.UNLOCK"
+        const val ACTION_TOGGLE_LOCK = "app.bilimusic.player.car_overlay.TOGGLE_LOCK"
+
+        const val DEFAULT_FONT_SCALE_PERCENT = 100
+        const val MIN_FONT_SCALE_PERCENT = 70
+        const val MAX_FONT_SCALE_PERCENT = 150
+        const val DEFAULT_BG_OPACITY = 85
+        const val MIN_BG_OPACITY = 20
+        const val MAX_BG_OPACITY = 100
+
+        private const val CARD_BASE_RGB = 0x0E1621
+        private const val LANDSCAPE_EDGE_MARGIN_DP = 20
+        private const val PORTRAIT_EDGE_MARGIN_DP = 16
+        private const val LANDSCAPE_MIN_WIDTH_DP = 240
+        private const val LANDSCAPE_MAX_WIDTH_DP = 380
+        private const val PORTRAIT_MIN_WIDTH_DP = 220
+        private const val MIN_HEIGHT_DP = 200
+        private const val EDGE_SNAP_THRESHOLD_DP = 48
+        private const val TICK_INTERVAL_MS = 120L
+        private const val USER_SCROLL_HOLD_MS = 2_500L
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val coverExecutor =
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "BiliMusicOverlayCover").apply { isDaemon = true }
+            }
+        private val coverCache =
+            object : LruCache<String, Bitmap>(8) {
+                override fun sizeOf(
+                    key: String,
+                    value: Bitmap,
+                ): Int = 1
+            }
+
+        @Volatile
+        var instance: LyricsOverlayService? = null
+            private set
+
+        @Volatile
+        var isVisible: Boolean = false
+            private set
+
+        @Volatile
+        var isLocked: Boolean = false
+            private set
+
+        @Volatile
+        var fontScalePercent: Int = DEFAULT_FONT_SCALE_PERCENT
+            private set
+
+        @Volatile
+        var backgroundOpacity: Int = DEFAULT_BG_OPACITY
+            private set
+
+        private var cachedTitle: String = "BiliMusic"
+        private var cachedArtist: String = ""
+        private var cachedCoverUrl: String? = null
+        private var cachedLines: List<OverlayLyricLine> = emptyList()
+        private var syncedPositionMs: Long = 0L
+        private var syncedAtElapsedMs: Long = 0L
+        private var cachedPlaying: Boolean = false
+        private var cachedRate: Float = 1.0f
+
+        private fun dpPx(
+            density: Float,
+            dpValue: Int,
+        ): Int = (dpValue * density).roundToInt()
+
+        internal fun computeDefaultGeometry(
+            bounds: OverlayDisplayBounds,
+            density: Float,
+        ): OverlayGeometry {
+            val safeDensity = density.coerceAtLeast(0.5f)
+            val marginPx = dpPx(safeDensity, if (bounds.isLandscape) LANDSCAPE_EDGE_MARGIN_DP else PORTRAIT_EDGE_MARGIN_DP)
+            val maxUsableWidth = (bounds.usableWidth - dpPx(safeDensity, 16)).coerceAtLeast(1)
+            val maxUsableHeight = (bounds.usableHeight - dpPx(safeDensity, 16)).coerceAtLeast(1)
+
+            val width =
+                if (bounds.isLandscape) {
+                    val minW = dpPx(safeDensity, LANDSCAPE_MIN_WIDTH_DP).coerceAtMost(maxUsableWidth)
+                    val maxW = dpPx(safeDensity, LANDSCAPE_MAX_WIDTH_DP).coerceAtMost(maxUsableWidth).coerceAtLeast(minW)
+                    (bounds.usableWidth * 0.22f).roundToInt().coerceIn(minW, maxW)
+                } else {
+                    val minW = dpPx(safeDensity, PORTRAIT_MIN_WIDTH_DP).coerceAtMost(maxUsableWidth)
+                    (bounds.usableWidth * 0.72f).roundToInt().coerceIn(minW, maxUsableWidth)
+                }
+
+            val minH = dpPx(safeDensity, MIN_HEIGHT_DP).coerceAtMost(maxUsableHeight)
+            val heightRatio = if (bounds.isLandscape) 0.68f else 0.40f
+            val height = (bounds.usableHeight * heightRatio).roundToInt().coerceIn(minH, maxUsableHeight)
+
+            val defaultX = bounds.insetEnd + marginPx
+            val defaultY =
+                if (bounds.isLandscape) {
+                    maxOf(bounds.insetTop + dpPx(safeDensity, 20), dpPx(safeDensity, 80))
+                } else {
+                    bounds.insetTop + (bounds.usableHeight * 0.14f).roundToInt()
+                }
+            return clampGeometry(
+                OverlayGeometry(x = defaultX, y = defaultY, width = width, height = height),
+                bounds,
+                safeDensity,
+            )
+        }
+
+        internal fun clampGeometry(
+            geometry: OverlayGeometry,
+            bounds: OverlayDisplayBounds,
+            density: Float,
+        ): OverlayGeometry {
+            val safeDensity = density.coerceAtLeast(0.5f)
+            val maxUsableWidth = (bounds.usableWidth - dpPx(safeDensity, 8)).coerceAtLeast(1)
+            val maxUsableHeight = (bounds.usableHeight - dpPx(safeDensity, 8)).coerceAtLeast(1)
+            val minW = dpPx(safeDensity, if (bounds.isLandscape) LANDSCAPE_MIN_WIDTH_DP else PORTRAIT_MIN_WIDTH_DP).coerceAtMost(maxUsableWidth)
+            val maxW =
+                if (bounds.isLandscape) {
+                    maxOf(dpPx(safeDensity, LANDSCAPE_MAX_WIDTH_DP), (bounds.usableWidth * 0.55f).roundToInt())
+                        .coerceAtMost(maxUsableWidth)
+                        .coerceAtLeast(minW)
+                } else {
+                    maxUsableWidth
+                }
+            val minH = dpPx(safeDensity, MIN_HEIGHT_DP).coerceAtMost(maxUsableHeight)
+            val width = geometry.width.coerceIn(minW, maxW)
+            val height = geometry.height.coerceIn(minH, maxUsableHeight)
+
+            val minX = bounds.insetEnd
+            val maxX = (bounds.screenWidth - bounds.insetStart - width).coerceAtLeast(minX)
+            val minY = bounds.insetTop
+            val maxY = (bounds.screenHeight - bounds.insetBottom - height).coerceAtLeast(minY)
+            return OverlayGeometry(
+                x = geometry.x.coerceIn(minX, maxX),
+                y = geometry.y.coerceIn(minY, maxY),
+                width = width,
+                height = height,
+            )
+        }
+
+        internal fun resizeFromBottomRight(
+            initial: OverlayGeometry,
+            dx: Float,
+            dy: Float,
+            bounds: OverlayDisplayBounds,
+            density: Float,
+        ): OverlayGeometry {
+            val safeDensity = density.coerceAtLeast(0.5f)
+            val maxUsableWidth = (bounds.usableWidth - dpPx(safeDensity, 8)).coerceAtLeast(1)
+            val maxUsableHeight = (bounds.usableHeight - dpPx(safeDensity, 8)).coerceAtLeast(1)
+            val minW = dpPx(safeDensity, if (bounds.isLandscape) LANDSCAPE_MIN_WIDTH_DP else PORTRAIT_MIN_WIDTH_DP).coerceAtMost(maxUsableWidth)
+            val maxW =
+                if (bounds.isLandscape) {
+                    maxOf(dpPx(safeDensity, LANDSCAPE_MAX_WIDTH_DP), (bounds.usableWidth * 0.65f).roundToInt())
+                        .coerceAtMost(maxUsableWidth)
+                        .coerceAtLeast(minW)
+                } else {
+                    maxUsableWidth
+                }
+            val minH = dpPx(safeDensity, MIN_HEIGHT_DP).coerceAtMost(maxUsableHeight)
+
+            // Keep the top-left corner anchored while resizing from the bottom-right handle.
+            val leftEdge = bounds.screenWidth - initial.x - initial.width
+            val availableWidth = (bounds.screenWidth - bounds.insetEnd - leftEdge).coerceAtLeast(minW)
+            val targetWidth = (initial.width + dx).roundToInt().coerceIn(minW, minOf(maxW, availableWidth))
+            val nextX = initial.x - (targetWidth - initial.width)
+
+            val availableHeight = (bounds.screenHeight - bounds.insetBottom - initial.y).coerceAtLeast(minH)
+            val targetHeight = (initial.height + dy).roundToInt().coerceIn(minH, minOf(maxUsableHeight, availableHeight))
+
+            return clampGeometry(
+                OverlayGeometry(x = nextX, y = initial.y, width = targetWidth, height = targetHeight),
+                bounds,
+                safeDensity,
+            )
+        }
+
+        internal fun backgroundColorForOpacity(opacityPercent: Int): Int {
+            val clamped = opacityPercent.coerceIn(MIN_BG_OPACITY, MAX_BG_OPACITY)
+            val alpha = (clamped * 255f / 100f).roundToInt().coerceIn(0, 255)
+            return (alpha shl 24) or CARD_BASE_RGB
+        }
+
+        internal fun estimatePlaybackPositionMs(
+            basePositionMs: Long,
+            syncedAtMs: Long,
+            nowMs: Long,
+            playing: Boolean,
+            rate: Float,
+        ): Long {
+            val base = basePositionMs.coerceAtLeast(0L)
+            if (!playing || syncedAtMs <= 0L || rate <= 0f) return base
+            val elapsed = (nowMs - syncedAtMs).coerceAtLeast(0L)
+            return base + (elapsed * rate).roundToLong()
+        }
+
+        internal fun snapHorizontalMargin(
+            x: Int,
+            minX: Int,
+            maxX: Int,
+            edgeMarginPx: Int,
+            snapThresholdPx: Int,
+        ): Int {
+            val safeMax = maxX.coerceAtLeast(minX)
+            val clamped = x.coerceIn(minX, safeMax)
+            if (safeMax - minX <= edgeMarginPx * 2) return clamped
+            return when {
+                clamped - minX <= snapThresholdPx -> minX + edgeMarginPx
+                safeMax - clamped <= snapThresholdPx -> (safeMax - edgeMarginPx).coerceAtLeast(minX)
+                else -> clamped
+            }
+        }
+
+        fun readAppearance(context: Context): Pair<Int, Int> {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val font = prefs.getInt(PREF_FONT_SCALE, fontScalePercent).coerceIn(MIN_FONT_SCALE_PERCENT, MAX_FONT_SCALE_PERCENT)
+            val opacity = prefs.getInt(PREF_BG_OPACITY, backgroundOpacity).coerceIn(MIN_BG_OPACITY, MAX_BG_OPACITY)
+            fontScalePercent = font
+            backgroundOpacity = opacity
+            return font to opacity
+        }
+
+        fun configureAppearance(
+            context: Context,
+            fontScalePercent: Int? = null,
+            backgroundOpacity: Int? = null,
+        ) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val editor = prefs.edit()
+            if (fontScalePercent != null) {
+                val clampedFont = fontScalePercent.coerceIn(MIN_FONT_SCALE_PERCENT, MAX_FONT_SCALE_PERCENT)
+                this.fontScalePercent = clampedFont
+                editor.putInt(PREF_FONT_SCALE, clampedFont)
+            }
+            if (backgroundOpacity != null) {
+                val clampedOpacity = backgroundOpacity.coerceIn(MIN_BG_OPACITY, MAX_BG_OPACITY)
+                this.backgroundOpacity = clampedOpacity
+                editor.putInt(PREF_BG_OPACITY, clampedOpacity)
+            }
+            editor.apply()
+            mainHandler.post {
+                instance?.applyAppearance()
+            }
+        }
+
+        fun show(context: Context) {
+            val intent = Intent(context, LyricsOverlayService::class.java).setAction(ACTION_SHOW)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun hide(context: Context) {
+            val running = instance
+            if (running != null) {
+                mainHandler.post { running.closeAndStop() }
+            } else {
+                isVisible = false
+                LyricsOverlayBridge.emitState(visible = false, locked = isLocked)
+                context.stopService(Intent(context, LyricsOverlayService::class.java))
+            }
+        }
+
+        fun setLocked(
+            context: Context,
+            locked: Boolean,
+        ) {
+            isLocked = locked
+            context
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_LOCKED, locked)
+                .apply()
+            mainHandler.post {
+                instance?.applyLockState(locked)
+                LyricsOverlayBridge.emitState(visible = isVisible, locked = isLocked)
+            }
+        }
+
+        fun updateTrackMeta(
+            title: String,
+            artist: String,
+            coverUrl: String?,
+        ) {
+            mainHandler.post {
+                cachedTitle = title.ifBlank { "BiliMusic" }
+                cachedArtist = artist
+                cachedCoverUrl = coverUrl
+                instance?.applyTrackMeta(cachedTitle, cachedArtist, cachedCoverUrl)
+            }
+        }
+
+        internal fun updateLyrics(lines: List<OverlayLyricLine>) {
+            mainHandler.post {
+                cachedLines = lines
+                instance?.applyLyrics(lines)
+            }
+        }
+
+        fun syncPlaybackState(
+            currentTimeMs: Long,
+            isPlaying: Boolean,
+            rate: Float = 1.0f,
+        ) {
+            mainHandler.post {
+                syncedPositionMs = currentTimeMs.coerceAtLeast(0L)
+                syncedAtElapsedMs = SystemClock.elapsedRealtime()
+                cachedPlaying = isPlaying
+                cachedRate = rate.coerceIn(0.25f, 4.0f)
+                instance?.applyPlaybackState()
+            }
+        }
+    }
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var windowManager: WindowManager? = null
+    private var rootFrame: FrameLayout? = null
+    private var cardBackgroundDrawable: GradientDrawable? = null
+    private var topFadeView: View? = null
+    private var bottomFadeView: View? = null
+    private var windowParams: WindowManager.LayoutParams? = null
+    private var controlBar: LinearLayout? = null
+    private var resizeHandleView: ImageView? = null
+    private var playPauseButton: ImageButton? = null
+    private var lockButton: ImageButton? = null
+    private var coverImageView: ImageView? = null
+    private var titleTextView: TextView? = null
+    private var artistTextView: TextView? = null
+    private var recyclerView: RecyclerView? = null
+    private var emptyTextView: TextView? = null
+    private var adapter: LyricsOverlayAdapter? = null
+    private var loadedCoverUrl: String? = null
+    private var coverTask: Future<*>? = null
+    private var userScrollingUntilMs: Long = 0L
+    private var lastLandscape: Boolean? = null
+
+    private val tickRunnable =
+        object : Runnable {
+            override fun run() {
+                if (!isVisible) return
+                updateActiveLyricLine(smooth = true)
+                if (cachedPlaying) {
+                    handler.postDelayed(this, TICK_INTERVAL_MS)
+                }
+            }
+        }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        isLocked = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(PREF_LOCKED, false)
+        readAppearance(this)
+        ensureNotificationChannel()
+    }
+
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int,
+    ): Int {
+        when (intent?.action) {
+            ACTION_HIDE -> {
+                closeAndStop()
+                return START_NOT_STICKY
+            }
+
+            ACTION_UNLOCK -> {
+                setLocked(this, false)
+                if (!isVisible) {
+                    closeAndStop()
+                    return START_NOT_STICKY
+                }
+                return START_STICKY
+            }
+
+            ACTION_LOCK -> {
+                setLocked(this, true)
+                return START_STICKY
+            }
+
+            ACTION_TOGGLE_LOCK -> {
+                setLocked(this, !isLocked)
+                return START_STICKY
+            }
+        }
+
+        if (!Settings.canDrawOverlays(this)) {
+            Log.w(
+                TAG,
+                "Cannot start overlay without SYSTEM_ALERT_WINDOW. Run: adb shell appops set $packageName SYSTEM_ALERT_WINDOW allow",
+            )
+            closeAndStop()
+            return START_NOT_STICKY
+        }
+
+        startOverlayForeground()
+        if (rootFrame == null) {
+            createOverlayWindow()
+        }
+        isVisible = rootFrame != null
+        applyTrackMeta(cachedTitle, cachedArtist, cachedCoverUrl)
+        applyLyrics(cachedLines)
+        applyPlaybackState()
+        applyAppearance()
+        applyLockState(isLocked)
+        LyricsOverlayBridge.emitState(visible = isVisible, locked = isLocked)
+        return START_STICKY
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        handler.post { adaptWindowToDisplay() }
+        handler.postDelayed({ adaptWindowToDisplay() }, 180L)
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        coverTask?.cancel(true)
+        coverTask = null
+        removeOverlayWindow()
+        isVisible = false
+        if (instance === this) instance = null
+        LyricsOverlayBridge.emitState(visible = false, locked = isLocked)
+        super.onDestroy()
+    }
+
+    private fun closeAndStop() {
+        handler.removeCallbacks(tickRunnable)
+        removeOverlayWindow()
+        isVisible = false
+        LyricsOverlayBridge.emitState(visible = false, locked = isLocked)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        stopSelf()
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val channel =
+            NotificationChannel(
+                CHANNEL_ID,
+                "车机悬浮歌词",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "保持悬浮歌词在导航与其他应用上方运行，并提供锁定/解锁入口"
+                setShowBadge(false)
+            }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(): Notification {
+        val launchIntent =
+            packageManager.getLaunchIntentForPackage(packageName)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+        val contentIntent =
+            launchIntent?.let {
+                PendingIntent.getActivity(
+                    this,
+                    10,
+                    it,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            }
+        val lockActionIntent =
+            PendingIntent.getService(
+                this,
+                11,
+                Intent(this, LyricsOverlayService::class.java).setAction(if (isLocked) ACTION_UNLOCK else ACTION_LOCK),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        val closeIntent =
+            PendingIntent.getService(
+                this,
+                12,
+                Intent(this, LyricsOverlayService::class.java).setAction(ACTION_HIDE),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        val statusText =
+            if (isLocked) {
+                "悬浮窗已锁定（触摸穿透中），点击下方可解锁"
+            } else {
+                "悬浮窗运行中，可拖动、缩放或点击下方锁定穿透"
+            }
+        return NotificationCompat
+            .Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_music_notification)
+            .setContentTitle(cachedTitle.ifBlank { "BiliMusic 悬浮歌词" })
+            .setContentText(statusText)
+            .setContentIntent(contentIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .addAction(
+                if (isLocked) R.drawable.ic_overlay_unlock else R.drawable.ic_overlay_lock,
+                if (isLocked) "解锁悬浮窗" else "锁定悬浮窗",
+                lockActionIntent,
+            ).addAction(
+                R.drawable.ic_overlay_close,
+                "关闭悬浮窗",
+                closeIntent,
+            ).build()
+    }
+
+    private fun startOverlayForeground() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun refreshNotification() {
+        if (!isVisible) return
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        runCatching { manager.notify(NOTIFICATION_ID, buildNotification()) }
+    }
+
+    private fun systemBarDimenPx(name: String): Int {
+        val id = resources.getIdentifier(name, "dimen", "android")
+        return if (id > 0) resources.getDimensionPixelSize(id).coerceAtLeast(0) else 0
+    }
+
+    private fun currentDisplayBounds(): OverlayDisplayBounds {
+        val wm = windowManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+            val metrics = wm.currentWindowMetrics
+            val bounds = metrics.bounds
+            val insets =
+                metrics.windowInsets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+                )
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                return OverlayDisplayBounds(
+                    screenWidth = bounds.width(),
+                    screenHeight = bounds.height(),
+                    insetStart = insets.left.coerceAtLeast(0),
+                    insetTop = insets.top.coerceAtLeast(0),
+                    insetEnd = insets.right.coerceAtLeast(0),
+                    insetBottom = insets.bottom.coerceAtLeast(0),
+                )
+            }
+        }
+        // Android 8 / 9 / 10 (API 26–29) fallback without API 30+ WindowMetrics.
+        val metrics = resources.displayMetrics
+        var width = metrics.widthPixels
+        var height = metrics.heightPixels
+        if (wm != null) {
+            @Suppress("DEPRECATION")
+            val display = wm.defaultDisplay
+            if (display != null) {
+                val real = Point()
+                @Suppress("DEPRECATION")
+                display.getRealSize(real)
+                if (real.x > 0 && real.y > 0) {
+                    width = real.x
+                    height = real.y
+                }
+            }
+        }
+        width = width.coerceAtLeast(dp(320))
+        height = height.coerceAtLeast(dp(320))
+        val statusBar = systemBarDimenPx("status_bar_height")
+        val navBar = systemBarDimenPx("navigation_bar_height")
+        val isLandscape = width > height
+        return OverlayDisplayBounds(
+            screenWidth = width,
+            screenHeight = height,
+            insetStart = 0,
+            insetTop = statusBar,
+            insetEnd = 0,
+            insetBottom = if (isLandscape) navBar.coerceAtMost(height / 5) else navBar,
+        )
+    }
+
+    private fun orientationPrefix(landscape: Boolean): String = if (landscape) "land" else "port"
+
+    private fun loadGeometryForBounds(bounds: OverlayDisplayBounds): OverlayGeometry {
+        val density = resources.displayMetrics.density
+        val defaultGeometry = computeDefaultGeometry(bounds, density)
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefix = orientationPrefix(bounds.isLandscape)
+        val xKey = "${prefix}_x"
+        val yKey = "${prefix}_y"
+        val wKey = "${prefix}_w"
+        val hKey = "${prefix}_h"
+        if (!prefs.contains(xKey) && !prefs.contains(wKey)) {
+            return defaultGeometry
+        }
+        val saved =
+            OverlayGeometry(
+                x = prefs.getInt(xKey, defaultGeometry.x),
+                y = prefs.getInt(yKey, defaultGeometry.y),
+                width = prefs.getInt(wKey, defaultGeometry.width),
+                height = prefs.getInt(hKey, defaultGeometry.height),
+            )
+        return clampGeometry(saved, bounds, density)
+    }
+
+    private fun saveGeometry(
+        landscape: Boolean,
+        geometry: OverlayGeometry,
+    ) {
+        val prefix = orientationPrefix(landscape)
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt("${prefix}_x", geometry.x)
+            .putInt("${prefix}_y", geometry.y)
+            .putInt("${prefix}_w", geometry.width)
+            .putInt("${prefix}_h", geometry.height)
+            .apply()
+    }
+
+    private fun createOverlayWindow() {
+        val wm = windowManager ?: return
+        val bounds = currentDisplayBounds()
+        lastLandscape = bounds.isLandscape
+        val geometry = loadGeometryForBounds(bounds)
+
+        val windowType =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+        val flags =
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                (if (isLocked) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0)
+
+        val params =
+            WindowManager
+                .LayoutParams(
+                    geometry.width,
+                    geometry.height,
+                    windowType,
+                    flags,
+                    PixelFormat.TRANSLUCENT,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.END
+                    x = geometry.x
+                    y = geometry.y
+                }
+        windowParams = params
+
+        val cardBg =
+            GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(20).toFloat()
+                setColor(backgroundColorForOpacity(backgroundOpacity))
+                setStroke(dp(1), 0x33FFFFFF)
+            }
+        cardBackgroundDrawable = cardBg
+
+        val shell =
+            FrameLayout(this).apply {
+                elevation = dp(12).toFloat()
+                background = cardBg
+                clipToOutline = true
+            }
+
+        val card =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+
+        val topBar = buildControlBar(params, wm, shell)
+        controlBar = topBar
+        card.addView(
+            topBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+
+        val trackBar = buildTrackInfoBar()
+        card.addView(
+            trackBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+
+        val divider =
+            View(this).apply {
+                setBackgroundColor(0x1FFFFFFF)
+            }
+        card.addView(
+            divider,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                marginStart = dp(14)
+                marginEnd = dp(14)
+            },
+        )
+
+        val lyricsContainer = buildLyricsContainer()
+        card.addView(
+            lyricsContainer,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
+        )
+
+        shell.addView(
+            card,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+        )
+
+        val resizeHandle =
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_overlay_resize_corner)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(dp(10), dp(10), dp(6), dp(6))
+                contentDescription = "拖动调整悬浮窗大小"
+                visibility = if (isLocked) View.GONE else View.VISIBLE
+            }
+        attachResizeListener(resizeHandle, params, wm, shell)
+        resizeHandleView = resizeHandle
+        shell.addView(
+            resizeHandle,
+            FrameLayout.LayoutParams(dp(36), dp(36), Gravity.BOTTOM or Gravity.END),
+        )
+
+        runCatching {
+            wm.addView(shell, params)
+            rootFrame = shell
+            updateAdaptiveFontScale(geometry.width)
+        }.onFailure { error ->
+            Log.e(TAG, "Failed to attach vertical lyrics overlay window", error)
+            rootFrame = null
+        }
+    }
+
+    private fun buildControlBar(
+        params: WindowManager.LayoutParams,
+        wm: WindowManager,
+        shell: View,
+    ): LinearLayout {
+        val bar =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(8), dp(8), dp(4))
+            }
+
+        val dragZone =
+            FrameLayout(this).apply {
+                contentDescription = "拖动悬浮窗"
+                val handlePill =
+                    View(this@LyricsOverlayService).apply {
+                        background =
+                            GradientDrawable().apply {
+                                shape = GradientDrawable.RECTANGLE
+                                cornerRadius = dp(2).toFloat()
+                                setColor(0x66DCE7F2)
+                            }
+                    }
+                addView(
+                    handlePill,
+                    FrameLayout.LayoutParams(dp(34), dp(4), Gravity.CENTER_VERTICAL or Gravity.START),
+                )
+            }
+        attachDragListener(dragZone, params, wm, shell)
+        bar.addView(dragZone, LinearLayout.LayoutParams(0, dp(32), 1f))
+
+        val prevButton =
+            createToolbarButton(R.drawable.ic_widget_previous, "上一首") {
+                LyricsOverlayBridge.dispatchControl("previous")
+            }
+        val playButton =
+            createToolbarButton(R.drawable.ic_widget_play, "播放或暂停") {
+                LyricsOverlayBridge.dispatchControl("toggle")
+            }
+        val nextButton =
+            createToolbarButton(R.drawable.ic_widget_next, "下一首") {
+                LyricsOverlayBridge.dispatchControl("next")
+            }
+        val lockBtn =
+            createToolbarButton(R.drawable.ic_overlay_unlock, "锁定悬浮窗") {
+                setLocked(this, !isLocked)
+            }
+        val closeButton =
+            createToolbarButton(R.drawable.ic_overlay_close, "关闭悬浮窗") {
+                closeAndStop()
+            }
+
+        playPauseButton = playButton
+        lockButton = lockBtn
+        bar.addView(prevButton)
+        bar.addView(playButton)
+        bar.addView(nextButton)
+        bar.addView(lockBtn)
+        bar.addView(closeButton)
+        return bar
+    }
+
+    private fun createToolbarButton(
+        iconRes: Int,
+        description: String,
+        onClick: () -> Unit,
+    ): ImageButton {
+        val size = dp(34)
+        val pad = dp(7)
+        return ImageButton(this).apply {
+            layoutParams = LinearLayout.LayoutParams(size, size).apply { marginStart = dp(2) }
+            setPadding(pad, pad, pad, pad)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.TRANSPARENT)
+            setImageResource(iconRes)
+            setColorFilter(0xFFEAF2F8.toInt())
+            contentDescription = description
+            setOnClickListener {
+                if (!isLocked) onClick()
+            }
+        }
+    }
+
+    private fun attachDragListener(
+        handle: View,
+        params: WindowManager.LayoutParams,
+        wm: WindowManager,
+        shell: View,
+    ) {
+        val touchSlop = dp(6)
+        var initialX = 0
+        var initialY = 0
+        var downX = 0f
+        var downY = 0f
+        var dragging = false
+
+        handle.setOnTouchListener { _, event ->
+            if (isLocked) return@setOnTouchListener false
+            val bounds = currentDisplayBounds()
+            val minX = bounds.insetEnd
+            val maxX = (bounds.screenWidth - bounds.insetStart - params.width).coerceAtLeast(minX)
+            val minY = bounds.insetTop
+            val maxY = (bounds.screenHeight - bounds.insetBottom - params.height).coerceAtLeast(minY)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = params.x
+                    initialY = params.y
+                    downX = event.rawX
+                    downY = event.rawY
+                    dragging = false
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        params.x = (initialX - dx).roundToInt().coerceIn(minX, maxX)
+                        params.y = (initialY + dy).roundToInt().coerceIn(minY, maxY)
+                        runCatching { wm.updateViewLayout(shell, params) }
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        val edgeMargin = dp(if (bounds.isLandscape) LANDSCAPE_EDGE_MARGIN_DP else PORTRAIT_EDGE_MARGIN_DP)
+                        val snappedX =
+                            snapHorizontalMargin(
+                                x = params.x,
+                                minX = minX,
+                                maxX = maxX,
+                                edgeMarginPx = edgeMargin,
+                                snapThresholdPx = dp(EDGE_SNAP_THRESHOLD_DP),
+                            )
+                        params.x = snappedX.coerceIn(minX, maxX)
+                        params.y = params.y.coerceIn(minY, maxY)
+                        runCatching { wm.updateViewLayout(shell, params) }
+                        saveGeometry(
+                            bounds.isLandscape,
+                            OverlayGeometry(params.x, params.y, params.width, params.height),
+                        )
+                    }
+                    dragging = false
+                    true
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    private fun attachResizeListener(
+        handle: View,
+        params: WindowManager.LayoutParams,
+        wm: WindowManager,
+        shell: View,
+    ) {
+        var initial = OverlayGeometry(params.x, params.y, params.width, params.height)
+        var downX = 0f
+        var downY = 0f
+        var resizing = false
+
+        handle.setOnTouchListener { _, event ->
+            if (isLocked) return@setOnTouchListener false
+            val bounds = currentDisplayBounds()
+            val density = resources.displayMetrics.density
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    initial = OverlayGeometry(params.x, params.y, params.width, params.height)
+                    downX = event.rawX
+                    downY = event.rawY
+                    resizing = true
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (!resizing) return@setOnTouchListener false
+                    val next =
+                        resizeFromBottomRight(
+                            initial = initial,
+                            dx = event.rawX - downX,
+                            dy = event.rawY - downY,
+                            bounds = bounds,
+                            density = density,
+                        )
+                    if (next.x != params.x || next.y != params.y || next.width != params.width || next.height != params.height) {
+                        params.x = next.x
+                        params.y = next.y
+                        params.width = next.width
+                        params.height = next.height
+                        runCatching { wm.updateViewLayout(shell, params) }
+                        updateAdaptiveFontScale(next.width)
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (resizing) {
+                        val clamped =
+                            clampGeometry(
+                                OverlayGeometry(params.x, params.y, params.width, params.height),
+                                bounds,
+                                density,
+                            )
+                        params.x = clamped.x
+                        params.y = clamped.y
+                        params.width = clamped.width
+                        params.height = clamped.height
+                        runCatching { wm.updateViewLayout(shell, params) }
+                        updateAdaptiveFontScale(clamped.width)
+                        saveGeometry(bounds.isLandscape, clamped)
+                    }
+                    resizing = false
+                    true
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    private fun buildTrackInfoBar(): LinearLayout {
+        val row =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(4), dp(14), dp(10))
+            }
+
+        val coverSize = dp(40)
+        val coverRadius = dp(8).toFloat()
+        val cover =
+            ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(coverSize, coverSize)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setImageResource(R.drawable.ic_widget_cover_placeholder)
+                outlineProvider =
+                    object : ViewOutlineProvider() {
+                        override fun getOutline(
+                            view: View,
+                            outline: Outline,
+                        ) {
+                            outline.setRoundRect(0, 0, view.width, view.height, coverRadius)
+                        }
+                    }
+                clipToOutline = true
+            }
+        coverImageView = cover
+        row.addView(cover)
+
+        val metaColumn =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams =
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginStart = dp(10)
+                    }
+            }
+
+        val titleView =
+            TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTextColor(0xFFF4F8FC.toInt())
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.MARQUEE
+                marqueeRepeatLimit = -1
+                isSelected = true
+                text = cachedTitle
+            }
+        val artistView =
+            TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(0xFF9EB1C2.toInt())
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+                text = cachedArtist.ifBlank { "BiliMusic" }
+                layoutParams =
+                    LinearLayout
+                        .LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply {
+                            topMargin = dp(2)
+                        }
+            }
+        titleTextView = titleView
+        artistTextView = artistView
+        metaColumn.addView(titleView)
+        metaColumn.addView(artistView)
+        row.addView(metaColumn)
+        return row
+    }
+
+    private fun buildLyricsContainer(): FrameLayout {
+        val host = FrameLayout(this)
+        val lyricAdapter =
+            LyricsOverlayAdapter { line ->
+                if (isLocked) return@LyricsOverlayAdapter
+                userScrollingUntilMs = 0L
+                syncedPositionMs = line.timeMs
+                syncedAtElapsedMs = SystemClock.elapsedRealtime()
+                updateActiveLyricLine(smooth = true)
+                LyricsOverlayBridge.dispatchSeek(line.timeMs)
+            }
+        adapter = lyricAdapter
+
+        val list =
+            RecyclerView(this).apply {
+                layoutManager = LinearLayoutManager(this@LyricsOverlayService)
+                adapter = lyricAdapter
+                clipToPadding = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                isVerticalFadingEdgeEnabled = true
+                setFadingEdgeLength(dp(44))
+                itemAnimator = null
+                addOnScrollListener(
+                    object : RecyclerView.OnScrollListener() {
+                        override fun onScrollStateChanged(
+                            recyclerView: RecyclerView,
+                            newState: Int,
+                        ) {
+                            if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+                                userScrollingUntilMs = SystemClock.elapsedRealtime() + USER_SCROLL_HOLD_MS
+                            }
+                        }
+                    },
+                )
+                addOnLayoutChangeListener { view, _, top, _, bottom, _, oldTop, _, oldBottom ->
+                    val height = bottom - top
+                    if (height > 0 && height != oldBottom - oldTop) {
+                        val verticalPad = (height / 2 - dp(28)).coerceAtLeast(dp(24))
+                        if (view.paddingTop != verticalPad || view.paddingBottom != verticalPad) {
+                            view.setPadding(0, verticalPad, 0, verticalPad)
+                        }
+                    }
+                }
+            }
+        recyclerView = list
+        host.addView(list, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        val empty =
+            TextView(this).apply {
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTextColor(0xFF9EB1C2.toInt())
+                text = "暂无歌词"
+            }
+        emptyTextView = empty
+        host.addView(empty, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        val fadeHeight = dp(36)
+        val fadeColor = backgroundColorForOpacity(backgroundOpacity)
+        val topFade =
+            View(this).apply {
+                background =
+                    GradientDrawable(
+                        GradientDrawable.Orientation.TOP_BOTTOM,
+                        intArrayOf(fadeColor, CARD_BASE_RGB),
+                    )
+            }
+        val bottomFade =
+            View(this).apply {
+                background =
+                    GradientDrawable(
+                        GradientDrawable.Orientation.BOTTOM_TOP,
+                        intArrayOf(fadeColor, CARD_BASE_RGB),
+                    )
+            }
+        topFadeView = topFade
+        bottomFadeView = bottomFade
+        host.addView(topFade, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, fadeHeight, Gravity.TOP))
+        host.addView(bottomFade, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, fadeHeight, Gravity.BOTTOM))
+        return host
+    }
+
+    private fun applyAppearance() {
+        val bgColor = backgroundColorForOpacity(backgroundOpacity)
+        cardBackgroundDrawable?.setColor(bgColor)
+        topFadeView?.background =
+            GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(bgColor, CARD_BASE_RGB),
+            )
+        bottomFadeView?.background =
+            GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(bgColor, CARD_BASE_RGB),
+            )
+        val widthPx = windowParams?.width ?: dp(300)
+        updateAdaptiveFontScale(widthPx)
+    }
+
+    private fun updateAdaptiveFontScale(widthPx: Int) {
+        val density = resources.displayMetrics.density.coerceAtLeast(0.5f)
+        val widthDp = widthPx / density
+        val scale = computeAdaptiveOverlayFontScale(widthDp, fontScalePercent)
+        adapter?.updateFontScale(scale)
+    }
+
+    private fun applyTrackMeta(
+        title: String,
+        artist: String,
+        coverUrl: String?,
+    ) {
+        titleTextView?.text = title.ifBlank { "BiliMusic" }
+        artistTextView?.text = artist.ifBlank { "BiliMusic" }
+        refreshNotification()
+        loadCover(coverUrl)
+    }
+
+    private fun loadCover(url: String?) {
+        val target = coverImageView ?: return
+        if (url.isNullOrBlank()) {
+            loadedCoverUrl = null
+            coverTask?.cancel(true)
+            target.setImageResource(R.drawable.ic_widget_cover_placeholder)
+            return
+        }
+        if (url == loadedCoverUrl) return
+        loadedCoverUrl = url
+        coverCache.get(url)?.let { cached ->
+            target.setImageBitmap(cached)
+            return
+        }
+        target.setImageResource(R.drawable.ic_widget_cover_placeholder)
+        coverTask?.cancel(true)
+        coverTask =
+            coverExecutor.submit {
+                val bitmap = fetchCoverBitmap(url)
+                if (bitmap != null) coverCache.put(url, bitmap)
+                handler.post {
+                    if (loadedCoverUrl != url) return@post
+                    val view = coverImageView ?: return@post
+                    if (bitmap != null) {
+                        view.setImageBitmap(bitmap)
+                    } else {
+                        view.setImageResource(R.drawable.ic_widget_cover_placeholder)
+                    }
+                }
+            }
+    }
+
+    private fun fetchCoverBitmap(value: String): Bitmap? =
+        runCatching {
+            val parsed = URL(value)
+            require(parsed.protocol == "https" || parsed.protocol == "http")
+            val connection = parsed.openConnection() as HttpURLConnection
+            try {
+                connection.connectTimeout = 5_000
+                connection.readTimeout = 5_000
+                connection.setRequestProperty("Referer", "https://www.bilibili.com/")
+                connection.setRequestProperty("User-Agent", "Mozilla/5.0 BiliMusic/Android")
+                require(connection.responseCode in 200..299)
+                val bytes =
+                    connection.inputStream.use { input ->
+                        val output = ByteArrayOutputStream()
+                        val buffer = ByteArray(8192)
+                        while (true) {
+                            if (Thread.currentThread().isInterrupted) return null
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            require(output.size() + count <= 4 * 1024 * 1024)
+                            output.write(buffer, 0, count)
+                        }
+                        output.toByteArray()
+                    }
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                var sample = 1
+                while (maxDim / sample > 192) sample *= 2
+                BitmapFactory.decodeByteArray(
+                    bytes,
+                    0,
+                    bytes.size,
+                    BitmapFactory.Options().apply { inSampleSize = sample },
+                )
+            } finally {
+                connection.disconnect()
+            }
+        }.getOrNull()
+
+    private fun applyLyrics(lines: List<OverlayLyricLine>) {
+        adapter?.submitLines(lines)
+        val hasLines = lines.isNotEmpty()
+        recyclerView?.visibility = if (hasLines) View.VISIBLE else View.GONE
+        emptyTextView?.visibility = if (hasLines) View.GONE else View.VISIBLE
+        if (hasLines) {
+            userScrollingUntilMs = 0L
+            updateActiveLyricLine(smooth = false)
+        }
+    }
+
+    private fun applyPlaybackState() {
+        playPauseButton?.setImageResource(if (cachedPlaying) R.drawable.ic_widget_pause else R.drawable.ic_widget_play)
+        updateActiveLyricLine(smooth = true)
+        handler.removeCallbacks(tickRunnable)
+        if (isVisible && cachedPlaying) {
+            handler.postDelayed(tickRunnable, TICK_INTERVAL_MS)
+        }
+    }
+
+    private fun updateActiveLyricLine(smooth: Boolean) {
+        val currentAdapter = adapter ?: return
+        if (cachedLines.isEmpty()) return
+        val estimatedMs =
+            estimatePlaybackPositionMs(
+                basePositionMs = syncedPositionMs,
+                syncedAtMs = syncedAtElapsedMs,
+                nowMs = SystemClock.elapsedRealtime(),
+                playing = cachedPlaying,
+                rate = cachedRate,
+            )
+        val targetIndex = findActiveOverlayLyricIndex(cachedLines, estimatedMs)
+        val allowScroll = SystemClock.elapsedRealtime() >= userScrollingUntilMs
+        currentAdapter.updateActiveIndex(
+            nextIndex = targetIndex,
+            recyclerView = if (allowScroll) recyclerView else null,
+            smooth = smooth,
+        )
+    }
+
+    private fun applyLockState(locked: Boolean) {
+        val params = windowParams
+        val root = rootFrame
+        val wm = windowManager
+        if (params != null && root != null && wm != null) {
+            val hadFlag = (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
+            if (hadFlag != locked) {
+                params.flags =
+                    if (locked) {
+                        params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    } else {
+                        params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                    }
+                runCatching { wm.updateViewLayout(root, params) }
+            }
+        }
+        lockButton?.setImageResource(if (locked) R.drawable.ic_overlay_lock else R.drawable.ic_overlay_unlock)
+        lockButton?.contentDescription = if (locked) "已锁定触摸穿透" else "锁定悬浮窗"
+        controlBar?.alpha = if (locked) 0.35f else 1f
+        resizeHandleView?.visibility = if (locked) View.GONE else View.VISIBLE
+        refreshNotification()
+    }
+
+    private fun adaptWindowToDisplay() {
+        val params = windowParams ?: return
+        val root = rootFrame ?: return
+        val wm = windowManager ?: return
+        val bounds = currentDisplayBounds()
+        val density = resources.displayMetrics.density
+        val orientationChanged = lastLandscape != null && lastLandscape != bounds.isLandscape
+        lastLandscape = bounds.isLandscape
+
+        val target =
+            if (orientationChanged) {
+                loadGeometryForBounds(bounds)
+            } else {
+                clampGeometry(
+                    OverlayGeometry(params.x, params.y, params.width, params.height),
+                    bounds,
+                    density,
+                )
+            }
+        if (params.x != target.x || params.y != target.y || params.width != target.width || params.height != target.height) {
+            params.x = target.x
+            params.y = target.y
+            params.width = target.width
+            params.height = target.height
+            runCatching { wm.updateViewLayout(root, params) }
+            updateAdaptiveFontScale(target.width)
+        }
+    }
+
+    private fun removeOverlayWindow() {
+        val root = rootFrame
+        val wm = windowManager
+        if (root != null && wm != null) {
+            runCatching { wm.removeView(root) }
+        }
+        rootFrame = null
+        cardBackgroundDrawable = null
+        topFadeView = null
+        bottomFadeView = null
+        windowParams = null
+        controlBar = null
+        resizeHandleView = null
+        playPauseButton = null
+        lockButton = null
+        coverImageView = null
+        titleTextView = null
+        artistTextView = null
+        recyclerView = null
+        emptyTextView = null
+        adapter = null
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
+}

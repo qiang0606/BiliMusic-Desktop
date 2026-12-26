@@ -13,6 +13,7 @@ import {PluginBlobSettings} from '../features/settings/PluginBlobSettings'
 import {ExtensionSettingsEntry} from '../features/settings/ExtensionsSettings'
 import {LoudnessSettings} from '../features/settings/LoudnessSettings'
 import {AudioFocusSettings} from '../features/settings/AudioFocusSettings'
+import {CarOverlayLyricsSettings} from '../features/settings/CarOverlayLyricsSettings'
 import {SystemTitleLyricsSettings} from '../features/settings/SystemTitleLyricsSettings'
 import {accountQueryKey, accountQueryFilter, resetAccountQueries} from '../services/queryKeys'
 import {useEffect, useState} from 'react'
@@ -71,6 +72,7 @@ export function LargeSettings({onOpenExtensions, onOpenPluginSettings, loginRequ
         <LoudnessSettings large />
         {isMobile && !isIOS && <AudioFocusSettings />}
         <SystemTitleLyricsSettings />
+        {isAndroid && <CarOverlayLyricsSettings />}
       </div>
       <details className="large-disclosure">
         <summary>
