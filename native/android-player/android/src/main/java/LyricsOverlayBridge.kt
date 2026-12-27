@@ -15,6 +15,13 @@ internal object LyricsOverlayBridge {
     @Volatile
     var listener: ((JSObject) -> Unit)? = null
 
+    @Volatile
+    var activityFinisher: (() -> Unit)? = null
+
+    internal fun finishActivity() {
+        runCatching { activityFinisher?.invoke() }
+    }
+
     fun command(
         context: Context,
         raw: String,

@@ -946,7 +946,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         if (status == "playing" || status == "buffering" || resolvingNative ||
-            focusResume.pending || resumeCheckpointReply != null
+            focusResume.pending || resumeCheckpointReply != null || LyricsOverlayService.isVisible
         ) {
             return
         }

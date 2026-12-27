@@ -89,13 +89,16 @@ class LyricsOverlayService : Service() {
         private const val TAG = "BiliMusicCarOverlay"
         private const val PREFS_NAME = "bilimusic-car-overlay-lyrics"
         private const val PREF_LOCKED = "windowLocked"
+        private const val PREF_KEEP_ALIVE_ACTIVE = "keepAliveActive"
         private const val PREF_FONT_SCALE = "fontScalePercent"
         private const val PREF_BG_OPACITY = "backgroundOpacity"
         private const val CHANNEL_ID = "bilimusic-car-overlay-lyrics"
         private const val NOTIFICATION_ID = 1042
 
         const val ACTION_SHOW = "app.bilimusic.player.car_overlay.SHOW"
+        const val ACTION_KEEP_ALIVE = "app.bilimusic.player.car_overlay.KEEP_ALIVE"
         const val ACTION_HIDE = "app.bilimusic.player.car_overlay.HIDE"
+        const val ACTION_FORCE_EXIT = "app.bilimusic.player.car_overlay.FORCE_EXIT"
         const val ACTION_HIDE_PANEL = "app.bilimusic.player.car_overlay.HIDE_PANEL"
         const val ACTION_SHOW_PANEL = "app.bilimusic.player.car_overlay.SHOW_PANEL"
         const val ACTION_LOCK = "app.bilimusic.player.car_overlay.LOCK"
@@ -384,15 +387,31 @@ class LyricsOverlayService : Service() {
             }
         }
 
+        private fun isKeepAliveActive(context: Context): Boolean =
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(PREF_KEEP_ALIVE_ACTIVE, false)
+
+        private fun setKeepAliveActive(
+            context: Context,
+            active: Boolean,
+        ) {
+            context
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_KEEP_ALIVE_ACTIVE, active)
+                .apply()
+        }
+
         fun show(context: Context) {
             isVisible = true
             isHidden = false
+            setKeepAliveActive(context, true)
             try {
                 val intent = Intent(context, LyricsOverlayService::class.java).setAction(ACTION_SHOW)
                 ContextCompat.startForegroundService(context, intent)
             } catch (error: Throwable) {
                 isVisible = false
                 isHidden = false
+                setKeepAliveActive(context, false)
                 LyricsOverlayBridge.emitState(visible = false, locked = isLocked, hidden = false)
                 throw error
             }
@@ -401,6 +420,7 @@ class LyricsOverlayService : Service() {
         fun hide(context: Context) {
             isVisible = false
             isHidden = false
+            setKeepAliveActive(context, false)
             val running = instance
             if (running != null) {
                 if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -499,6 +519,8 @@ class LyricsOverlayService : Service() {
     private var playPauseButton: ImageButton? = null
     private var hideButton: ImageButton? = null
     private var lockButton: ImageButton? = null
+    private var openAppButton: ImageButton? = null
+    private var exitAppButton: ImageButton? = null
     private var coverImageView: ImageView? = null
     private var titleTextView: TextView? = null
     private var artistTextView: TextView? = null
@@ -537,10 +559,35 @@ class LyricsOverlayService : Service() {
         flags: Int,
         startId: Int,
     ): Int {
+        // When Android restarts a START_STICKY service after LMK (intent == null),
+        // only restore if the user had not explicitly closed or force-exited the app.
+        if (intent == null && !isKeepAliveActive(this)) {
+            closeAndStop()
+            return START_NOT_STICKY
+        }
+
         when (intent?.action) {
             ACTION_HIDE -> {
                 closeAndStop()
                 return START_NOT_STICKY
+            }
+
+            ACTION_FORCE_EXIT -> {
+                forceExitApp()
+                return START_NOT_STICKY
+            }
+
+            ACTION_KEEP_ALIVE -> {
+                if (!isKeepAliveActive(this) || !Settings.canDrawOverlays(this)) {
+                    closeAndStop()
+                    return START_NOT_STICKY
+                }
+                runCatching { startOverlayForeground() }
+                if (!isHidden && rootFrame == null) {
+                    createOverlayWindow()
+                }
+                isVisible = rootFrame != null || collapsedBadge != null
+                return if (isVisible) START_STICKY else START_NOT_STICKY
             }
 
             ACTION_HIDE_PANEL -> {
@@ -582,6 +629,7 @@ class LyricsOverlayService : Service() {
             return START_NOT_STICKY
         }
 
+        setKeepAliveActive(this, true)
         isHidden = false
         removeCollapsedBadge()
         val foregroundStarted =
@@ -611,6 +659,28 @@ class LyricsOverlayService : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        // Car head-units often clear background tasks when launching navigation (e.g. Amap).
+        // Re-assert foreground status if the user intentionally kept the overlay active.
+        if (isKeepAliveActive(this) && Settings.canDrawOverlays(this)) {
+            runCatching {
+                startOverlayForeground()
+                ContextCompat.startForegroundService(
+                    applicationContext,
+                    Intent(applicationContext, LyricsOverlayService::class.java).setAction(ACTION_KEEP_ALIVE),
+                )
+            }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_MODERATE) {
+            coverCache.evictAll()
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         handler.post { adaptWindowToDisplay() }
@@ -631,6 +701,7 @@ class LyricsOverlayService : Service() {
     }
 
     private fun closeAndStop() {
+        setKeepAliveActive(this, false)
         handler.removeCallbacks(tickRunnable)
         removeCollapsedBadge()
         removeOverlayWindow()
@@ -644,6 +715,49 @@ class LyricsOverlayService : Service() {
             stopForeground(true)
         }
         stopSelf()
+    }
+
+    private fun bringAppToForeground() {
+        val launch =
+            packageManager.getLaunchIntentForPackage(packageName)?.apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                )
+            }
+        if (launch != null) {
+            runCatching { startActivity(launch) }
+                .onFailure { error -> Log.w(TAG, "Failed to bring BiliMusic to foreground", error) }
+        }
+    }
+
+    private fun forceExitApp() {
+        setKeepAliveActive(this, false)
+        handler.removeCallbacksAndMessages(null)
+        coverTask?.cancel(true)
+        coverTask = null
+        removeCollapsedBadge()
+        removeOverlayWindow()
+        isVisible = false
+        isHidden = false
+        LyricsOverlayBridge.emitState(visible = false, locked = isLocked, hidden = false)
+        runCatching { PlaybackService.instance?.control("stop", 0.0) }
+        runCatching { stopService(Intent(this, PlaybackService::class.java)) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        stopSelf()
+        LyricsOverlayBridge.finishActivity()
+        handler.postDelayed(
+            {
+                android.os.Process.killProcess(android.os.Process.myPid())
+            },
+            150L,
+        )
     }
 
     private fun ensureNotificationChannel() {
@@ -664,7 +778,11 @@ class LyricsOverlayService : Service() {
     private fun buildNotification(): Notification {
         val launchIntent =
             packageManager.getLaunchIntentForPackage(packageName)?.apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                )
             }
         val contentIntent =
             launchIntent?.let {
@@ -700,7 +818,7 @@ class LyricsOverlayService : Service() {
             when {
                 isLocked -> "悬浮窗已锁定（触摸穿透中，不可隐藏），点击下方可解锁"
                 isHidden -> "悬浮窗已隐藏，点击屏幕「词」悬浮标或下方可恢复显示"
-                else -> "悬浮窗运行中，可拖动、缩放、隐藏或锁定穿透"
+                else -> "悬浮窗常驻运行中，可唤起主界面、缩放、隐藏或锁定穿透"
             }
         val builder =
             NotificationCompat
@@ -709,6 +827,8 @@ class LyricsOverlayService : Service() {
                 .setContentTitle(cachedTitle.ifBlank { "BiliMusic 悬浮歌词" })
                 .setContentText(statusText)
                 .setContentIntent(contentIntent)
+                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setSilent(true)
@@ -1310,7 +1430,7 @@ class LyricsOverlayService : Service() {
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(4), dp(14), dp(10))
+                setPadding(dp(12), dp(4), dp(8), dp(10))
             }
 
         val coverSize = dp(40)
@@ -1320,6 +1440,7 @@ class LyricsOverlayService : Service() {
                 layoutParams = LinearLayout.LayoutParams(coverSize, coverSize)
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 setImageResource(R.drawable.ic_widget_cover_placeholder)
+                contentDescription = "点击打开 BiliMusic"
                 outlineProvider =
                     object : ViewOutlineProvider() {
                         override fun getOutline(
@@ -1330,6 +1451,9 @@ class LyricsOverlayService : Service() {
                         }
                     }
                 clipToOutline = true
+                setOnClickListener {
+                    if (!isLocked) bringAppToForeground()
+                }
             }
         coverImageView = cover
         row.addView(cover)
@@ -1340,6 +1464,7 @@ class LyricsOverlayService : Service() {
                 layoutParams =
                     LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                         marginStart = dp(10)
+                        marginEnd = dp(4)
                     }
             }
 
@@ -1379,6 +1504,23 @@ class LyricsOverlayService : Service() {
         metaColumn.addView(titleView)
         metaColumn.addView(artistView)
         row.addView(metaColumn)
+
+        val openAppBtn =
+            createToolbarButton(R.drawable.ic_overlay_open_app, "打开 BiliMusic") {
+                bringAppToForeground()
+            }.apply {
+                setColorFilter(0xFF7AF2E4.toInt())
+            }
+        val exitAppBtn =
+            createToolbarButton(R.drawable.ic_overlay_exit_app, "强制退出 BiliMusic") {
+                forceExitApp()
+            }.apply {
+                setColorFilter(0xFFFF8585.toInt())
+            }
+        openAppButton = openAppBtn
+        exitAppButton = exitAppBtn
+        row.addView(openAppBtn)
+        row.addView(exitAppBtn)
         return row
     }
 
@@ -1787,6 +1929,10 @@ class LyricsOverlayService : Service() {
         hideButton?.isEnabled = !locked
         hideButton?.alpha = if (locked) 0.28f else 1f
         hideButton?.contentDescription = if (locked) "已锁定，不可隐藏悬浮窗" else "隐藏悬浮窗"
+        openAppButton?.isEnabled = !locked
+        openAppButton?.alpha = if (locked) 0.28f else 1f
+        exitAppButton?.isEnabled = !locked
+        exitAppButton?.alpha = if (locked) 0.28f else 1f
         controlBar?.alpha = if (locked) 0.35f else 1f
         val handleVisibility = if (locked) View.GONE else View.VISIBLE
         resizeHandleViews.forEach { it.visibility = handleVisibility }
@@ -1853,6 +1999,8 @@ class LyricsOverlayService : Service() {
         playPauseButton = null
         hideButton = null
         lockButton = null
+        openAppButton = null
+        exitAppButton = null
         coverImageView = null
         titleTextView = null
         artistTextView = null

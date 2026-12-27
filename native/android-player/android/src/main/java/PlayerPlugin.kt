@@ -180,6 +180,7 @@ class PlayerPlugin(
 
     override fun onDestroy(activity: androidx.appcompat.app.AppCompatActivity) {
         neteaseLogin?.cancel()
+        LyricsOverlayBridge.activityFinisher = null
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -664,6 +665,12 @@ class PlayerPlugin(
         )
         PlaybackService.listener = { event -> trigger("state", event) }
         LyricsOverlayBridge.listener = { event -> trigger("overlayLyrics", event) }
+        LyricsOverlayBridge.activityFinisher = {
+            activity.runOnUiThread {
+                runCatching { activity.finishAndRemoveTask() }
+                    .onFailure { runCatching { activity.finish() } }
+            }
+        }
         PlaybackService.controllerListener = { controller -> activity.mediaController = controller }
         PlaybackService.instance?.attachController()
     }
